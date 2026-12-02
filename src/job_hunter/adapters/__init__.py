@@ -21,6 +21,7 @@ from .oracle_hcm import OracleHcmAdapter
 from .paycom import PaycomAdapter
 from .paylocity import PaylocityAdapter
 from .phenom import PhenomAdapter
+from .rippling import RipplingAdapter
 from .smartrecruiters import SmartRecruitersAdapter
 from .stealth_html import StealthHtmlAdapter
 from .successfactors_rmk import SuccessFactorsRmkAdapter
@@ -36,6 +37,7 @@ ADAPTERS: dict[str, AdapterType] = {
     "successfactors_rmk": SuccessFactorsRmkAdapter,
     "successfactors_rmk_v2": SuccessFactorsRmkV2Adapter,
     "lever": LeverAdapter,
+    "rippling": RipplingAdapter,
     "ashby": AshbyAdapter,
     "greenhouse": GreenhouseAdapter,
     "oracle_hcm": OracleHcmAdapter,

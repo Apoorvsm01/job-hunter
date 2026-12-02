@@ -113,3 +113,28 @@ def test_bare_ambiguous_code_without_structured_country_stays_a_state():
     this case requires the adapter to supply a structured country, not a text heuristic."""
     decision = evaluate_location("Maharashtra, IN")
     assert decision.us_eligible
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hybrid (Boca Raton, FL)",  # Rippling wraps the place in parentheses
+        "Boca Raton, FL; FL",  # ... and repeats a bare state after a ";"
+        "Atlanta, GA; Dallas, TX; Phoenix, AZ.",  # last-but-one entries end at ";"
+    ],
+)
+def test_unambiguous_state_code_ends_at_a_closing_paren_or_semicolon(text):
+    decision = evaluate_location(text)
+    assert decision.us_eligible is True
+    assert decision.evidence.startswith("recognized U.S. state")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hybrid (Burnaby, British Columbia, CA)",  # CA is Canada here; ")" must not make it a state
+        "Hybrid (Burnaby, British Columbia, CA); Burnaby, Canada",
+    ],
+)
+def test_ambiguous_code_inside_parentheses_is_not_promoted_to_a_state(text):
+    assert evaluate_location(text).us_eligible is False

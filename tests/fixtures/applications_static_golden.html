@@ -39,6 +39,10 @@
   .app-notes-label { flex: 1 1 260px; }
   .app-days { color: var(--ink-soft); font-size: 13px; align-self: center; }
   .app-delete { font: inherit; font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--danger); cursor: pointer; }
+  #app-filters { display: flex; flex-wrap: wrap; gap: 10px 16px; margin: 0 0 20px; }
+  #app-filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-soft); }
+  #app-filters select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
+  .app-row[hidden] { display: none; }
   .app-empty { color: var(--muted); padding: 24px 0; }
   .live-bar { position: fixed; bottom: 24px; right: 24px; z-index: 10; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; font-family: "IBM Plex Mono", monospace; font-size: 12px; }
   .live-bar { pointer-events: none; }
@@ -54,9 +58,11 @@
   <h1>Applications</h1>
   <p class="subhead">2 tracked applications. Changes save immediately.</p>
   <div id="app-counts"><span data-count-status="all">Total <b>2</b></span><span data-count-status="offer">Offer <b>1</b></span><span data-count-status="interviewing">Interviewing <b>0</b></span><span data-count-status="applied">Applied <b>1</b></span><span data-count-status="saved">Saved <b>0</b></span><span data-count-status="rejected">Rejected <b>0</b></span><span data-count-status="withdrawn">Withdrawn <b>0</b></span></div>
+  <div id="app-filters"><label>Status <select id="app-filter-status"><option value="active" selected>Active (hide rejected and withdrawn)</option><option value="">All statuses</option><option value="offer">Offer</option><option value="interviewing">Interviewing</option><option value="applied">Applied</option><option value="saved">Saved</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select></label><label>Company <select id="app-filter-company"><option value="">All companies</option><option value="Acme">Acme</option></select></label></div>
+  <p id="app-filter-empty" class="app-empty" hidden>No applications match these filters.</p>
   <p id="app-empty" class="app-empty" hidden>No tracked applications yet &mdash; open the radar and press <b>Track</b> on a job.</p>
-  <div id="app-rows"><article class="app-row" data-source-key="acme" data-job-id="1" data-status="offer" data-applied-at="2026-09-10" data-posting="open"><div class="app-main"><a class="app-title" href="https://example.com/1" target="_blank" rel="noopener">Perception Engineer</a><div class="app-sub">Acme &middot; Detroit, MI &middot; Score 82 &middot; <span class="posting-open">Posting open</span></div></div><div class="app-controls"><label>Status <select class="app-status"><option value="saved">Saved</option><option value="applied">Applied</option><option value="interviewing">Interviewing</option><option value="offer" selected>Offer</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select></label><label>Applied <input type="date" class="app-date" value="2026-09-10"></label><span class="app-days">Applied 16 days ago</span><label class="app-notes-label">Notes <textarea class="app-notes" rows="2" maxlength="4000">
-</textarea></label><button type="button" class="app-delete">Delete</button></div></article><article class="app-row" data-source-key="acme" data-job-id="2" data-status="applied" data-applied-at="2026-09-20" data-posting="closed"><div class="app-main"><a class="app-title" href="https://example.com/1" target="_blank" rel="noopener">ADAS Engineer</a><div class="app-sub">Acme &middot; Detroit, MI &middot; Score 82 &middot; <span class="posting-closed">Posting closed</span></div></div><div class="app-controls"><label>Status <select class="app-status"><option value="saved">Saved</option><option value="applied" selected>Applied</option><option value="interviewing">Interviewing</option><option value="offer">Offer</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select></label><label>Applied <input type="date" class="app-date" value="2026-09-20"></label><span class="app-days">Applied 6 days ago</span><label class="app-notes-label">Notes <textarea class="app-notes" rows="2" maxlength="4000">
+  <div id="app-rows"><article class="app-row" data-source-key="acme" data-job-id="1" data-status="offer" data-applied-at="2026-09-10" data-posting="open" data-company="Acme"><div class="app-main"><a class="app-title" href="https://example.com/1" target="_blank" rel="noopener">Perception Engineer</a><div class="app-sub">Acme &middot; Detroit, MI &middot; Score 82 &middot; <span class="posting-open">Posting open</span></div></div><div class="app-controls"><label>Status <select class="app-status"><option value="saved">Saved</option><option value="applied">Applied</option><option value="interviewing">Interviewing</option><option value="offer" selected>Offer</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select></label><label>Applied <input type="date" class="app-date" value="2026-09-10"></label><span class="app-days">Applied 16 days ago</span><label class="app-notes-label">Notes <textarea class="app-notes" rows="2" maxlength="4000">
+</textarea></label><button type="button" class="app-delete">Delete</button></div></article><article class="app-row" data-source-key="acme" data-job-id="2" data-status="applied" data-applied-at="2026-09-20" data-posting="closed" data-company="Acme"><div class="app-main"><a class="app-title" href="https://example.com/1" target="_blank" rel="noopener">ADAS Engineer</a><div class="app-sub">Acme &middot; Detroit, MI &middot; Score 82 &middot; <span class="posting-closed">Posting closed</span></div></div><div class="app-controls"><label>Status <select class="app-status"><option value="saved">Saved</option><option value="applied" selected>Applied</option><option value="interviewing">Interviewing</option><option value="offer">Offer</option><option value="rejected">Rejected</option><option value="withdrawn">Withdrawn</option></select></label><label>Applied <input type="date" class="app-date" value="2026-09-20"></label><span class="app-days">Applied 6 days ago</span><label class="app-notes-label">Notes <textarea class="app-notes" rows="2" maxlength="4000">
 Sent a note</textarea></label><button type="button" class="app-delete">Delete</button></div></article></div>
 </main>
 <div class="live-bar">
@@ -600,7 +606,31 @@ Sent a note</textarea></label><button type="button" class="app-delete">Delete</b
   var reloadLink = $('live-reload-link');
   if (reloadLink) reloadLink.addEventListener('click', function (evt) { evt.preventDefault(); location.reload(); });
 
+  // Filters: by default the rejected and withdrawn rows are hidden. Applied on load and when a
+  // filter changes, never when a row's own status is edited, so a row never vanishes under you.
+  function applyFilters() {
+    var st = $('app-filter-status'), co = $('app-filter-company');
+    var status = st ? st.value : '', company = co ? co.value : '';
+    var shown = 0, total = 0;
+    rowsList().forEach(function (row) {
+      total += 1;
+      var ok = true;
+      if (status === 'active') ok = row.dataset.status !== 'rejected' && row.dataset.status !== 'withdrawn';
+      else if (status) ok = row.dataset.status === status;
+      if (ok && company && row.dataset.company !== company) ok = false;
+      row.hidden = !ok;
+      if (ok) shown += 1;
+    });
+    var none = $('app-filter-empty');
+    if (none) none.hidden = !(total > 0 && shown === 0);
+  }
+  ['app-filter-status', 'app-filter-company'].forEach(function (id) {
+    var el = $(id);
+    if (el) el.addEventListener('change', applyFilters);
+  });
+
   updateCounts();
+  applyFilters();
   sync.flush();
 })();
 

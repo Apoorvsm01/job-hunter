@@ -2389,3 +2389,82 @@ companies:
       # rejected (8 of 16 real U.S. jobs); this opt-in rewrites it to "Long Beach, CA, USA".
       location_us_state_zip: true
       description_selector: ".job_description, body"
+  # ===== Quantum computing watchlist (onboarded 2026-12-01) =====
+  - key: rigetti
+    company: Rigetti Computing
+    adapter: lever
+    platform: lever
+    config:
+      # rigetti.com/careers links its openings to jobs.lever.co/rigetti/<uuid>, so this is Lever's
+      # public postings API, same family as tri/zoox — plain httpx, no cookies. Confirmed live
+      # 2026-12-01: GET api.lever.co/v0/postings/rigetti?mode=json returns 10 postings (a small
+      # board) and both sample jobs (2ba95ee4-..., fa3531f7-...) are present with matching
+      # title/hostedUrl. Lever splits a posting across description/lists/additional (see the tri
+      # entry), so all three are read. `createdAt` (epoch ms) is on every posting; `country` ("US")
+      # and `workplaceType` (onsite/hybrid/remote) are on every posting. 8 of 10 carry a structured
+      # `salaryRange`, which LeverAdapter turns into pay text. Locations are Berkeley/Fremont, CA
+      # (often "Berkeley, CA or Fremont, CA") plus one "Future Open Position" (United States) that is
+      # an evergreen talent-pool entry, not a real opening.
+      list_url: https://api.lever.co/v0/postings/rigetti?mode=json
+      listing_description_path: [description, lists, additional]
+      fields:
+        id: id
+        title: text
+        url: hostedUrl
+        location: categories.location
+        department: categories.department
+        employment_type: categories.commitment
+        work_arrangement: workplaceType
+        posted_at: createdAt
+  - key: ionq
+    company: IonQ
+    adapter: greenhouse
+    platform: greenhouse
+    config:
+      # ionq.com/careers#open-positions is a skin over Greenhouse (its job links are
+      # ionq.com/job?gh_jid=<id>), board token `ionq`. boards-api.greenhouse.io/v1/boards/ionq/jobs
+      # is the same public, unauthenticated feed as anthropic/waymo. Confirmed live 2026-12-01:
+      # ONE request with content=true returns 99 jobs, each with full content, a department and
+      # first_published; the sample job (6231249004, Staff Technical Program Manager, Louisville CO)
+      # is present, and absolute_url is the real candidate-facing ionq.com page. Roughly half are
+      # outside the U.S. (Oxford UK alone is 22, plus Geneva, Seoul, Toronto, Göteborg, India);
+      # location.py filters them. Multi-site rows are "A; B; C" strings and pass through as-is.
+      list_url: https://boards-api.greenhouse.io/v1/boards/ionq/jobs?content=true
+      items_path: jobs
+      listing_description_path: content
+      fields:
+        id: id
+        title: title
+        url: absolute_url
+        location: location.name
+        department: departments.0.name
+        posted_at: first_published
+  - key: dwave
+    company: D-Wave Quantum
+    adapter: rippling
+    platform: rippling
+    config:
+      # ats.rippling.com/d-wave-quantum/jobs is a Next.js front end over Rippling ATS. Its page
+      # embeds the first 20 jobs in __NEXT_DATA__, but the real public backend is two plain JSON
+      # endpoints with no auth/cookies (confirmed live 2026-12-01): the flat legacy list below
+      # (all jobs in one request: 47 rows = 37 unique jobs, because a job is repeated once per work
+      # location) and a per-job record at .../jobs/<uuid>. The newer paged v2 API
+      # (ats.rippling.com/api/v2/board/<slug>/jobs?page=N) was rejected: 3 pages returned
+      # duplicate rows across and within pages (40 rows, 32 unique of 47), so paging it silently
+      # drops jobs. The list has NO dates and no description; the per-job record has `createdOn`
+      # (posting date), `description.role` + `description.company`, `workLocations`,
+      # `department.name`, `employmentType` and structured `payRangeDetails` — so every job's
+      # detail is fetched (see adapters/rippling.py). The sample job (49c876b7-..., "Staff
+      # Product Manager, QPU [665]", New Haven CT, $140,000-$170,000) was read through both calls.
+      # Titles end in a requisition number ("[665]"), kept as posted. About half the jobs are U.S.
+      # (New Haven CT, Boca Raton FL, remote U.S.); the rest are Burnaby Canada, UK, Ireland, Italy
+      # and Japan.
+      list_url: https://api.rippling.com/platform/api/ats/v1/board/d-wave-quantum/jobs
+      detail_url_template: https://api.rippling.com/platform/api/ats/v1/board/d-wave-quantum/jobs/{id}
+      detail_description_path: [description.role, description.company]
+      fields:
+        id: uuid
+        title: name
+        url: url
+        location: workLocation.label
+        department: department.label

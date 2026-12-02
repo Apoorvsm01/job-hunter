@@ -1149,3 +1149,5 @@ config/settings.yaml
 
 # Ignore content of brag folder
 brag-output
+# Personal Qwoted pitch skill (not for the general repo)
+.claude/skills/qwoted-pitch/

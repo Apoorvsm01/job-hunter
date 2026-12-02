@@ -107,7 +107,7 @@ ranked `SearchResult` JSON.
   `greenhouse.py`, `oracle_hcm.py`, `phenom.py`, `successfactors_rmk.py`, `html_paginated.py`,
   `html_multi_index.py`, `discovered_api.py`, `stealth_html.py`, `adp_recruiting.py`, `apple.py`,
   `eightfold.py`, `successfactors_rmk_v2.py`, `bosch.py`, `zf.py`, `csod.py`, `icims_attract.py`,
-  `dayforce.py`, `smartrecruiters.py`, `paycom.py`, `paylocity.py`, `ultipro.py`, `brose.py`), registered in
+  `dayforce.py`, `smartrecruiters.py`, `paycom.py`, `paylocity.py`, `ultipro.py`, `brose.py`, `rippling.py`), registered in
   `adapters/__init__.py`'s `ADAPTERS` dict, selected via `companies.yaml`'s `adapter` key. All
   inherit `JobAdapter` (`adapters/base.py`): retry-with-backoff `request()` (429/500/502/503/504 +
   network/timeout, honors `Retry-After`), default `healthcheck()`. Adapters implement
@@ -132,6 +132,13 @@ ranked `SearchResult` JSON.
   are silently ignored, e.g. Honda's `start`/`num` vs. real `from`/`s`), render once with Scrapling
   (`stealth_html`'s `AsyncStealthySession`) to discover the real DOM/links, then hardcode as static
   config — browser as a one-time discovery tool, not a runtime dependency (`docs/SPEC.md` §5.20).
+
+  Rippling ATS boards (`ats.rippling.com/<slug>/jobs`, D-Wave) are a Next.js skin over a public flat list
+  at `api.rippling.com/platform/api/ats/v1/board/<slug>/jobs` that repeats a job once per location (47
+  rows = 37 jobs), plus a per-job record with the date, description and pay; the paged v2 API duplicates
+  rows across pages, so don't page it. Reusable lesson: after onboarding, compare unique `job_id` count
+  to row count, and audit `us_eligible=0` location strings for real U.S. places (that is how the
+  `)`/`;` state-boundary gap in `location.py` was found).
 
   Other lessons: a static frontend Bearer token embedded in plain HTML (not from a login endpoint)
   is safe to reuse, same category as Ashby's public key (`bosch.py`). When one CSS class holds

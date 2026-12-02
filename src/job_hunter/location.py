@@ -218,7 +218,12 @@ def _state_match(
         if re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", text, re.I):
             return abbreviation, name
         # Require punctuation before two-letter codes to avoid words such as "Remote US" or "IN".
-        match = re.search(rf"(?:,|/|\||\s-\s)\s*{abbreviation}(?:\s|,|/|\||$)", text, re.I)
+        # A closing ")" or a ";" also ends an *unambiguous* code: "Hybrid (Boca Raton, FL)" and
+        # "Boca Raton, FL; FL" (Rippling/D-Wave) were rejected as non-U.S. because only whitespace,
+        # "," "/" "|" or the end counted. Ambiguous codes (CA, IN, GA ... see above) keep the
+        # old, narrower boundary: "Hybrid (Burnaby, British Columbia, CA)" must not become a state.
+        end = r"(?:\s|,|/|\||$)" if abbreviation in _AMBIGUOUS_STATE_COUNTRY_CODES else r"(?:\s|,|;|\)|/|\||$)"
+        match = re.search(rf"(?:,|/|\||\s-\s)\s*{abbreviation}{end}", text, re.I)
         if match:
             if abbreviation in _AMBIGUOUS_STATE_COUNTRY_CODES and _ambiguous_code_is_country_marker(
                 abbreviation,

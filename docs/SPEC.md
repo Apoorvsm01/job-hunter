@@ -144,7 +144,7 @@ pagination) or `page_number_parameter` (1-indexed page-number pagination), `post
 `html_paginated` key plus `wait_selector`.
 
 Use `scripts/endpoint_probe.py` (or curl) during development to inspect a candidate endpoint
-before writing config for it — never hand-invent an endpoint shape (§5.23).
+before writing config for it — never hand-invent an endpoint shape (§5.24).
 
 ### 3.5 Field mappings: what each source's payload feeds, and how a break shows up
 
@@ -245,6 +245,7 @@ is judged still valid.
 | `successfactors_rmk` | `SuccessFactorsRmkAdapter` | SAP SuccessFactors career-site JSON |
 | `successfactors_rmk_v2` | `SuccessFactorsRmkV2Adapter` | same underlying SuccessFactors RMK ("Job2Web") platform, but the newer client-rendered web-component search widget: unauthenticated `POST .../services/recruiting/v1/jobs`, paginated by a body `pageNumber`, plus a plain-HTML detail page needing label-matched (not CSS-positional) parsing — see §5.12 |
 | `lever` | `LeverAdapter` | Lever public JSON API |
+| `rippling` | `RipplingAdapter` | Rippling ATS public board API (`api.rippling.com/platform/api/ats/v1/board/<slug>/jobs`) — subclasses `json_api.ConfigurableJsonAdapter` to merge the list's per-location duplicate rows and read date/description/pay from the per-job record — see §5.23 |
 | `ashby` | `AshbyAdapter` | Ashby public posting API (`api.ashbyhq.com/posting-api/job-board/<org>`) — bare alias like `lever`, pure config, no bespoke code |
 | `greenhouse` | `GreenhouseAdapter` | Greenhouse public Job Board API (`boards-api.greenhouse.io/v1/boards/<token>/jobs`) — subclasses `json_api.ConfigurableJsonAdapter` only to unescape its HTML-entity-double-encoded `content` field |
 | `oracle_hcm` | `OracleHcmAdapter` | Oracle HCM REST, subclasses `json_api.ConfigurableJsonAdapter` with pagination (`config: {paginate: true, total_path: ...}`) |
@@ -277,13 +278,13 @@ All adapters inherit `JobAdapter` (`adapters/base.py`), which supplies retry-wit
 (`request()`), and a default `healthcheck()`. Adapters implement `fetch_summaries()` (required)
 and optionally `fetch_detail()`.
 
-### 5.2 Currently configured companies (81, `config/companies.yaml`)
+### 5.2 Currently configured companies (97, `config/companies.yaml`)
 
 Live, current numbers: `uv run job-hunter source-status`. **Every row is deterministic Python —
 none of it runs an LLM**; collection always executes as plain `asyncio`/httpx/selectolax(/Scrapling)
 code, identically on every run. The only LLM involvement anywhere in the system is later and
 separate: `job-reviewer` scoring the JSON output against a resume — it reads this data, it doesn't
-produce it. Getting a *new* source working still takes one-time reverse-engineering (§5.23), but
+produce it. Getting a *new* source working still takes one-time reverse-engineering (§5.24), but
 that's a cost paid once per company, not per search.
 
 | Key | Company | Adapter | Posted date | Tools used |
@@ -381,6 +382,9 @@ that's a cost paid once per company, not per search.
 | hyundai_mobis | Hyundai MOBIS | paylocity | Yes (`PublishedDate`, JSON-LD `datePosted` confirmed a stable but wrong +5h and not used) | httpx + selectolax — a new platform family, Paylocity Recruiting (§5.20); the entire job list, with structured per-job location, is embedded in the listing's own plain HTML as `window.pageData`, no separate API; detail-page JSON-LD is confirmed absent on some jobs, so description comes from label-matched `Description`/`Requirements` divs instead (12 jobs, Mobis Technical Center of North America, Plymouth MI) |
 | stryker | Stryker | workday | Yes (`startDate`/`postedOn`) | httpx only — the branded careers.stryker.com front end sits over a public Workday CXS API (`stryker.wd1.myworkdayjobs.com/StrykerCareers`, ~1,450 jobs globally); `Location_Country` = United States of America is a real facet (854 jobs vs 89 for India), applied via `applied_facets`; `public_base_url` is the native host, not the CXS JSON host |
 | nikon_slm | Nikon SLM Solutions | html_paginated | Yes (JSON-LD `datePosted`, detail page only) | httpx only — rexx systems board, plain server-rendered `/job-offers.html` (16 jobs, one page); job id hashed via `fallback_job_id`; opt-in `location_us_state_zip` rewrites bare "City ST 12345" to "City, ST, USA" (otherwise 8 real U.S. jobs were rejected by `location.py`); US board only |
+| rigetti | Rigetti Computing | lever | Yes (`createdAt`) | httpx only — public Lever postings API (`api.lever.co/v0/postings/rigetti`), 10 jobs, structured `salaryRange` on 8; quantum-computing watchlist |
+| ionq | IonQ | greenhouse | Yes (`first_published`) | httpx only — ionq.com/careers is a skin over Greenhouse (board token `ionq`), `?content=true` inlines all 99 descriptions in one request; about 40% non-U.S. (Oxford UK 22, Geneva, Seoul, Toronto…); quantum-computing watchlist |
+| dwave | D-Wave Quantum | rippling | Yes (`createdOn`, detail record only) | httpx only — Rippling ATS public board API (flat list + per-job record, §5.23); 37 jobs after merging per-location duplicate rows; every job's detail fetched; quantum-computing watchlist |
 
 Adapter mix (84 entries): workday ×16, greenhouse ×13, successfactors_rmk ×8, ashby ×6, oracle_hcm ×5,
 lever ×4, eightfold ×4, unsupported ×4, html_paginated ×3, phenom ×2, adp_recruiting ×2, stealth_html ×2,
@@ -977,7 +981,41 @@ with higher job ids later, so it looks real rather than a per-request "now", but
 stable across days, and several jobs share 08-27/09-01 (probably batch publishing); no early-stop. A
 first run fetches all 103 detail pages, including non-U.S. ones.
 
-### 5.23 Adding a new source
+### 5.23 The `rippling` adapter — a Next.js front end over a flat public API that repeats rows
+
+**D-Wave** (`ats.rippling.com/d-wave-quantum/jobs`) is a Rippling ATS board. The page embeds its first
+20 jobs in `__NEXT_DATA__`, but the page is not the source: Rippling exposes two plain JSON endpoints
+with no auth or cookies. The flat legacy list `api.rippling.com/platform/api/ats/v1/board/<slug>/jobs`
+returns every job in one request, and `.../jobs/<uuid>` returns one job's full record. The newer paged
+v2 API (`ats.rippling.com/api/v2/board/<slug>/jobs?page=N`) was rejected after testing: its three
+pages returned duplicate rows across and within pages (40 rows, 32 unique of 47), so paging it would
+silently drop jobs.
+
+`RipplingAdapter` subclasses `ConfigurableJsonAdapter` for three reasons, each confirmed live:
+
+- **The list repeats a job once per work location** (47 rows, 37 jobs). Rows are merged by `uuid` and
+  their location labels joined, so one job is one summary.
+- **The list has no date and no description.** The per-job record has `createdOn` (the posting date),
+  the description split across `description.role` and `description.company` (job-specific text is
+  read first), `workLocations` and `department.name`. Because the list has no `posted_at`, every
+  job's detail is fetched (no recency shortcut): ~40 small requests for this board.
+- **Pay is in structured `payRangeDetails`** for some jobs (9 of 37) and in description text for
+  others. Only per-year USD pairs with start <= end become pay text (in `extras`, so the description
+  and its `content_hash` are untouched); an hourly or non-USD figure is never guessed into an annual
+  dollar one.
+
+Caveats: titles end in a requisition number ("[665]"), kept as posted. `employmentType` is kept in
+`extras` only, because the collector reads employment type from the listing, which has none. A job's
+location can be several strings ("Hybrid (New Haven, CT, US); New Haven, CT"); `location.py` reads
+each. Booked here as a general `location.py` fix found while onboarding: a state code now also ends
+at `)` or `;` ("Hybrid (Boca Raton, FL)", "Boca Raton, FL; FL" were rejected as non-U.S.). It applies
+to unambiguous codes only: CA/IN/GA and the other codes that are also country codes keep the old,
+narrower boundary, so "(Burnaby, British Columbia, CA)" does not become California. Measured across
+all 56,939 stored jobs before shipping: exactly 3 flipped, all correct. Not fixed (separate, existing):
+"Burnaby, British Columbia, CA" with no parentheses still reads as California, because Canadian
+provinces are not in the non-U.S. evidence list.
+
+### 5.24 Adding a new source
 
 A one-time reverse-engineering step, not something that happens on every search: fetch the plain
 page (`scripts/endpoint_probe.py` or curl) to check for a real JSON API or clean static HTML
@@ -1735,7 +1773,7 @@ changed target does not fit.
   Server running locally (or reachable on the LAN) before `job-reviewer` can score anything.
 - The company catalog's history: started from 22 originally requested companies, gained Woven by
   Toyota (onboarded later), and dropped Audi and Mercedes-Benz entirely (neither ever had a working
-  endpoint) — 21 total, then grown steadily via the `onboard-source` skill (§5.23) with each new
+  endpoint) — 21 total, then grown steadily via the `onboard-source` skill (§5.24) with each new
   company's live count, mechanism, and any caveats recorded in its own row/subsection under §5.2 —
   see that section (or `uv run job-hunter source-status`) for the current, authoritative count
   rather than a number restated here that would only go stale again.
