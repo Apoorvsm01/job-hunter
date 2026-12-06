@@ -78,7 +78,7 @@ def _row_html(app: dict[str, Any], *, posting: str, today: date) -> str:
     return (
         f'<article class="app-row" data-source-key="{_attr(app["source_key"])}" '
         f'data-job-id="{_attr(app["job_id"])}" data-status="{_attr(status)}" '
-        f'data-applied-at="{_attr(applied)}" data-posting="{posting}">'
+        f'data-applied-at="{_attr(applied)}" data-posting="{posting}" data-company="{_attr(app["company"])}">'
         f'<div class="app-main"><a class="app-title" href="{_safe_href(app["url"])}" target="_blank" '
         f'rel="noopener">{_e(app["title"])}</a>'
         f'<div class="app-sub">{meta} &middot; <span class="posting-{posting}">Posting {posting}</span></div></div>'
@@ -107,6 +107,21 @@ def render_applications_page(
     counts_html = f'<span data-count-status="all">Total <b>{len(applications)}</b></span>' + "".join(
         f'<span data-count-status="{s}">{s.capitalize()} <b>{counts[s]}</b></span>' for s in STATUS_ORDER
     )
+    companies = sorted({a["company"] for a in applications if a.get("company")}, key=str.lower)
+    status_options = (
+        '<option value="active" selected>Active (hide rejected and withdrawn)</option>'
+        '<option value="">All statuses</option>'
+        + "".join(f'<option value="{s}">{s.capitalize()}</option>' for s in STATUS_ORDER)
+    )
+    company_options = '<option value="">All companies</option>' + "".join(
+        f'<option value="{_attr(c)}">{_e(c)}</option>' for c in companies
+    )
+    filters_html = (
+        '<div id="app-filters">'
+        f'<label>Status <select id="app-filter-status">{status_options}</select></label>'
+        f'<label>Company <select id="app-filter-company">{company_options}</select></label>'
+        '</div>'
+    )
     scripts = [f"<script>window.__APPS_LIVE__ = {_json_for_script({'versions': versions})};</script>"]
     for name in _SCRIPTS:
         source = (render_radar._TEMPLATE_DIR / name).read_text(encoding="utf-8")
@@ -128,6 +143,7 @@ def render_applications_page(
         "__TITLE__": "Applications",
         "__SUBHEAD__": _e(subhead),
         "__COUNTS__": counts_html,
+        "__FILTERS__": filters_html,
         "__EMPTY_HIDDEN__": " hidden" if applications else "",
         "__ARCHIVE__": archive,
         "__ROWS__": rows,

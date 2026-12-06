@@ -22,6 +22,7 @@ from job_hunter.adapters.oracle_hcm import OracleHcmAdapter
 from job_hunter.adapters.paycom import PaycomAdapter
 from job_hunter.adapters.paylocity import PaylocityAdapter
 from job_hunter.adapters.phenom import PhenomAdapter
+from job_hunter.adapters.rippling import RipplingAdapter, pay_text_from_pay_ranges
 from job_hunter.adapters.smartrecruiters import SmartRecruitersAdapter
 from job_hunter.adapters.successfactors_rmk_v2 import SuccessFactorsRmkV2Adapter
 from job_hunter.adapters.ultipro import UltiProAdapter
@@ -2884,3 +2885,107 @@ async def test_oracle_hcm_pay_range_from_by_id_flex_field():
     assert detail.application_deadline is not None
     result = evaluate_salary(detail.extras["pay_text"])
     assert (result.min_value, result.max_value) == (100000.0, 150000.0)
+
+
+def _rippling_company() -> CompanyConfig:
+    base = "https://api.example/board/acme/jobs"
+    return CompanyConfig(
+        key="acme_rippling",
+        company="Acme Quantum",
+        adapter="rippling",
+        config={
+            "list_url": base,
+            "detail_url_template": base + "/{id}",
+            "detail_description_path": ["description.role", "description.company"],
+            "fields": {
+                "id": "uuid",
+                "title": "name",
+                "url": "url",
+                "location": "workLocation.label",
+                "department": "department.label",
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_rippling_merges_per_location_rows_and_reads_the_detail_record():
+    """Rippling's flat list repeats a job once per work location and has no date or
+    description; the per-job record carries `createdOn`, the split description, locations and
+    structured pay. Two rows for one uuid must become one summary with both locations."""
+    base = "https://api.example/board/acme/jobs"
+    row = {"uuid": "u1", "name": "Staff PM [665]", "url": "https://ats.example/acme/jobs/u1"}
+    respx.get(base).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {**row, "department": {"id": "R&D", "label": "R&D"}, "workLocation": {"label": "New Haven, CT"}},
+                {**row, "department": {"id": "R&D", "label": "R&D"}, "workLocation": {"label": "Boca Raton, FL"}},
+                {
+                    "uuid": "u2",
+                    "name": "Cryo Engineer",
+                    "url": "https://ats.example/acme/jobs/u2",
+                    "department": {"id": "R&D", "label": "R&D"},
+                    "workLocation": {"label": "Burnaby, Canada"},
+                },
+            ],
+        )
+    )
+    respx.get(base + "/u1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "uuid": "u1",
+                "name": "Staff PM [665]",
+                "description": {"role": "<p>Lead the QPU roadmap.</p>", "company": "<p>About Acme.</p>"},
+                "workLocations": ["Hybrid (New Haven, CT, US)"],
+                "department": {"name": "Product Management", "base_department": "R&D"},
+                "employmentType": {"label": "SALARIED_FT", "id": "Salaried, full-time"},
+                "createdOn": "2026-11-20T08:22:56.716000-08:00",
+                "payRangeDetails": [
+                    {"location": "New Haven, CT", "currency": "USD", "frequency": "YEAR", "rangeStart": 140000.0, "rangeEnd": 170000.0}
+                ],
+                "board": {"legalNotice": "x" * 5000},
+                "activeJobApplication": {"basicQuestions": []},
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = RipplingAdapter(_rippling_company(), client, CollectionConfig(max_retries=0))
+        jobs = await adapter.fetch_summaries()
+        assert [job.job_id for job in jobs] == ["u1", "u2"]
+        assert jobs[0].location_raw == "New Haven, CT; Boca Raton, FL"
+        assert jobs[0].url == "https://ats.example/acme/jobs/u1"
+        assert jobs[0].posted_at is None  # the list has no date; only the detail does
+        detail = await adapter.fetch_detail(jobs[0])
+    assert detail.description.index("QPU roadmap") < detail.description.index("About Acme")
+    assert detail.posted_at is not None and detail.posted_at.year == 2026 and detail.posted_at.day == 20
+    assert detail.department == "Product Management"
+    assert detail.extras["employmentType"]["id"] == "Salaried, full-time"
+    assert detail.location_raw == "Hybrid (New Haven, CT, US); New Haven, CT; Boca Raton, FL"
+    assert detail.extras["pay_text"] == "Pay range: $140,000 - $170,000 a year."
+    assert "board" not in detail.extras and "activeJobApplication" not in detail.extras
+    evidence = evaluate_salary(detail.extras["pay_text"])
+    assert (evidence.min_value, evidence.max_value) == (140000, 170000)
+
+
+@pytest.mark.parametrize(
+    ("ranges", "expected"),
+    [
+        ([], None),
+        ([{"currency": "USD", "frequency": "HOUR", "rangeStart": 30, "rangeEnd": 40}], None),
+        ([{"currency": "CAD", "frequency": "YEAR", "rangeStart": 100000, "rangeEnd": 120000}], None),
+        ([{"currency": "USD", "frequency": "YEAR", "rangeStart": 120000, "rangeEnd": 100000}], None),
+        ([{"currency": "USD", "frequency": "YEAR", "rangeStart": None, "rangeEnd": 100000}], None),
+        (
+            [
+                {"location": "A", "currency": "USD", "frequency": "YEAR", "rangeStart": 100000, "rangeEnd": 120000},
+                {"location": "B", "currency": "USD", "frequency": "YEAR", "rangeStart": 90000, "rangeEnd": 110000},
+            ],
+            "Pay range across locations: $90,000 - $120,000 a year (A: $100,000 - $120,000; B: $90,000 - $110,000).",
+        ),
+    ],
+)
+def test_rippling_pay_text_only_uses_yearly_usd_pairs(ranges, expected):
+    assert pay_text_from_pay_ranges({"payRangeDetails": ranges}) == expected
