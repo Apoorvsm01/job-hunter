@@ -1639,7 +1639,7 @@ stops — this is a safe, idempotent skill to invoke any time, not only right af
 ### 11.2 Resume and outreach (skills + JD export)
 
 Two skills, `resume-generator` and `outreach-writer`, turn a collected job plus the owner's master
-resume into a tailored resume (HTML + PDF) and outreach copy (email, cover letter). Python owns
+resume into a tailored resume (HTML + PDF) and outreach copy (email, LinkedIn message, cover letter). Python owns
 retrieval and mechanics; the skills own the writing. No Word/`.docx` path, no hook, no MCP.
 
 **Data layout** (personal inputs under git-ignored `config/resume/`, generated outputs under git-ignored `data/`):
@@ -1729,9 +1729,9 @@ changed target does not fit.
   initials of a multi-word folder name, a one-word name kept whole, legal suffixes skipped; a
   `[abbrev: SHORT] Company_Name` bullet in `personalization.md` overrides it; the folder keeps the full name), one `resume_log.csv` row, and a report of paths, pages, fill and applied
   personalization. Next: `outreach-writer`.
-- `outreach-writer` - input: a JD (file, company folder or pasted), which deliverable(s) (email, cover
-  letter, both), optional free-text instructions, `--project`. Output in `data/output/<Company>/`:
-  `<LastName>_Email_<CompanyTag>_<YYYY-MM-DD>.txt` and `<FirstName>_CL-<CompanyTag>-<RoleToken>_<YYYY-MM-DD>.pdf`
+- `outreach-writer` - input: a JD (file, company folder or pasted), which deliverable(s) (email, LinkedIn
+  message, cover letter, both), optional free-text instructions, `--project`. Output in `data/output/<Company>/`:
+  `<LastName>_Email_<CompanyTag>_<YYYY-MM-DD>.txt`, `<LastName>_LinkedIn_<CompanyTag>_<YYYY-MM-DD>.txt` and `<FirstName>_CL-<CompanyTag>-<RoleToken>_<YYYY-MM-DD>.pdf`
   (plus `.html` build artifact and `.txt` copy), and a report of word counts and applied
   personalization. It stops when `resume-files` or `contact` fails.
 
