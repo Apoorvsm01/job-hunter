@@ -385,6 +385,7 @@ that's a cost paid once per company, not per search.
 | rigetti | Rigetti Computing | lever | Yes (`createdAt`) | httpx only — public Lever postings API (`api.lever.co/v0/postings/rigetti`), 10 jobs, structured `salaryRange` on 8; quantum-computing watchlist |
 | ionq | IonQ | greenhouse | Yes (`first_published`) | httpx only — ionq.com/careers is a skin over Greenhouse (board token `ionq`), `?content=true` inlines all 99 descriptions in one request; about 40% non-U.S. (Oxford UK 22, Geneva, Seoul, Toronto…); quantum-computing watchlist |
 | dwave | D-Wave Quantum | rippling | Yes (`createdOn`, detail record only) | httpx only — Rippling ATS public board API (flat list + per-job record, §5.23); 37 jobs after merging per-location duplicate rows; every job's detail fetched; quantum-computing watchlist |
+| international | International Motors | icims_attract | Yes (`posted_date`, same value as the job page's JSON-LD `datePosted`) | httpx only — same iCIMS "Attract" `/api/jobs` widget as Rivian (§5.16); full description inline; pay from custom `tags6`/`tags7` via `pay_paths` (172 jobs, all US) |
 
 Adapter mix (84 entries): workday ×16, greenhouse ×13, successfactors_rmk ×8, ashby ×6, oracle_hcm ×5,
 lever ×4, eightfold ×4, unsupported ×4, html_paginated ×3, phenom ×2, adp_recruiting ×2, stealth_html ×2,
@@ -819,6 +820,13 @@ sorted newest-first the top page only spans ~4 days — so `IcimsAttractAdapter`
 full catalog via ordinary `page`/`limit` params (`config: {paginate: true}`), a different
 pagination shape than Oracle HCM's offset-embedded-in-URL convention, which is why it's a small
 new adapter rather than pure `oracle_hcm`-style config reuse.
+
+International Motors (`careers.international.com`, formerly Navistar) runs the same widget and is
+config-only apart from pay: its ranges are not in the description but in the custom listing fields
+`tags6`/`tags7`. The opt-in `config: {pay_paths: [...]}` stores the two values as
+`extras["detail"]["pay_text"]` (read by `salary.py`, outside `content_hash`). A posting with only one
+figure (some hourly jobs) gets no salary. `posting_expiry_date`, set on a few postings, is not read as
+an application deadline.
 
 ### 5.17 The `dayforce` adapter — a public two-call CSRF handshake
 

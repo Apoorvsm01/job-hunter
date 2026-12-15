@@ -2989,3 +2989,54 @@ async def test_rippling_merges_per_location_rows_and_reads_the_detail_record():
 )
 def test_rippling_pay_text_only_uses_yearly_usd_pairs(ranges, expected):
     assert pay_text_from_pay_ranges({"payRangeDetails": ranges}) == expected
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_icims_attract_pay_paths_keep_tag_pay_as_pay_text():
+    def job(slug, low, high):
+        data = {
+            "slug": slug,
+            "title": "Test Engineer",
+            "description": "<p>Validate vehicles.</p>",
+            "tags6": [low] if low else [],
+            "tags7": [high] if high else [],
+        }
+        return {"data": data}
+
+    respx.get("https://careers.example.com/api/jobs").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "totalCount": 2,
+                "jobs": [
+                    job("1", "USD $84,800.00/Yr.", "USD $127,200.00/Yr."),
+                    job("2", "USD $20.00/Hr.", None),
+                ],
+            },
+        )
+    )
+    company = CompanyConfig(
+        key="example",
+        company="Example",
+        adapter="icims_attract",
+        config={
+            "paginate": True,
+            "list_url": "https://careers.example.com/api/jobs",
+            "items_path": "jobs",
+            "total_path": "totalCount",
+            "listing_description_path": "data.description",
+            "pay_paths": ["data.tags6.0", "data.tags7.0"],
+            "fields": {"id": "data.slug", "title": "data.title", "url": "data.slug"},
+        },
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = adapters_pkg.ADAPTERS["icims_attract"](company, client, CollectionConfig())
+        with_range, single = await adapter.fetch_summaries()
+        detail = await adapter.fetch_detail(with_range)
+        single_detail = await adapter.fetch_detail(single)
+
+    assert detail.description == "<p>Validate vehicles.</p>"
+    salary = evaluate_salary(detail.extras["pay_text"])
+    assert (salary.min_value, salary.max_value) == (84800, 127200)
+    assert single_detail.extras is None  # one figure is not a range
