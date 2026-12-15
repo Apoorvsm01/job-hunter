@@ -19,7 +19,7 @@ def test_project_configs_validate():
     settings = load_settings(root / "config/settings.example.yaml")
     assert settings.version == 1
     companies = load_companies(root / "config/companies.yaml")
-    assert len(companies) == 98 and len({item.key for item in companies}) == 98
+    assert len(companies) == 99 and len({item.key for item in companies}) == 99
     # config/settings.example.yaml's own committed retention: values, not just the model defaults.
     assert settings.retention.closed_job_after_days == 10
     assert settings.retention.report_after_days == 15
