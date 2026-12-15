@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from ..models import JobSummary
+from ..extras import PAY_TEXT_KEY
+from ..models import JobDetail, JobSummary
 from .base import SchemaError, nested
 from .json_api import ConfigurableJsonAdapter
 
@@ -24,7 +25,19 @@ class IcimsAttractAdapter(ConfigurableJsonAdapter):
     default 30-day recency window, not just an early-stop optimization.
     `config: {paginate: true}` loops page=1.. until either an empty page or the
     running item count reaches total_path, reusing `_items_to_jobs()` per page exactly
-    like `oracle_hcm.py` does."""
+    like `oracle_hcm.py` does.
+
+    `config: {pay_paths: [low, high]}` is opt-in for a site that states pay only in custom
+    listing tags (International Motors: `tags6`/`tags7`), not in the description: both values
+    are stored as `extras["detail"]["pay_text"]` for `salary.py`."""
+
+    async def fetch_detail(self, summary: JobSummary) -> JobDetail:
+        detail = await super().fetch_detail(summary)
+        paths = self.company.config.get("pay_paths") or []
+        pay = [str(nested(summary.raw, path) or "").strip() for path in paths]
+        if len(pay) == 2 and all(pay):
+            detail.extras = {PAY_TEXT_KEY: f"Pay range: {pay[0]} - {pay[1]}"}
+        return detail
 
     async def fetch_summaries(self) -> list[JobSummary]:
         cfg = self.company.config

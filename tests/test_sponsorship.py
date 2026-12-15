@@ -158,6 +158,8 @@ def test_unavailable_wording_and_citizenship_only_are_not_available():
         "Security Requirements: Must be a U.S. Citizen. Must hold or be eligible to obtain "
         "and maintain a U.S. security clearance",
         "U.S. citizenship is required for this role.",
+        "Indefinite U.S. work authorized individuals only. Future sponsorship for work "
+        "authorization not available",
     ]
     for text in examples:
         decision = evaluate_sponsorship(text)

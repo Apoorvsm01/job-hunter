@@ -2468,3 +2468,42 @@ companies:
         url: url
         location: workLocation.label
         department: department.label
+  - key: international
+    company: International Motors
+    adapter: icims_attract
+    platform: icims_attract
+    config:
+      # International Motors (formerly Navistar, TRATON group). careers.international.com is
+      # the same iCIMS "Attract"/Jibe widget as Rivian (above): plain anonymous GET
+      # /api/jobs, full HTML description inline, no detail fetch. The apply link's host
+      # (apply-salary-internationalmotors.icims.com) is only the ATS login step. 172 jobs at
+      # onboarding (all US, unique ids across 2 pages of 100). Pay is stated only in the
+      # custom tags6/tags7 ("USD $84,800.00/Yr."), hence pay_paths; some hourly jobs give a
+      # single figure, which is left without a salary. data.department is always empty, so
+      # categories.0.name fills department. Sample job 60792 ("Senior Test Engineer - ADAS
+      # Vehicle Validation", New Carlisle, Indiana) confirmed present.
+      paginate: true
+      list_url: https://careers.international.com/api/jobs
+      params:
+        sortBy: posted_date
+        descending: true
+        internal: false
+      limit: 100
+      items_path: jobs
+      total_path: totalCount
+      detail_base_url: https://careers.international.com/jobs/
+      listing_description_path: data.description
+      pay_paths:
+        - data.tags6.0
+        - data.tags7.0
+      fields:
+        id: data.slug
+        title: data.title
+        url: data.slug
+        location: data.location_name
+        city: data.city
+        state: data.state
+        country: data.country_code
+        department: data.categories.0.name
+        employment_type: data.employment_type
+        posted_at: data.posted_date

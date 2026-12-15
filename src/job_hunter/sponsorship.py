@@ -63,7 +63,8 @@ _NOT_AVAILABLE = [
         r"unable to sponsor",
         # "unavailable" (no "is not") covers e.g. "Future sponsorship for work
         # authorization unavailable" — the wording above only names "employment visa status".
-        r"sponsorship.{0,40}(?:is not available|unavailable)",
+        # Also the verb-less "Future sponsorship for work authorization not available" (Bosch).
+        r"sponsorship.{0,40}(?:(?:is |are )?not available|unavailable)",
         r"not authorized to sponsor",
         r"not require.{0,40}sponsorship",
         r"not need.{0,30}sponsorship",
