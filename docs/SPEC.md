@@ -386,6 +386,7 @@ that's a cost paid once per company, not per search.
 | ionq | IonQ | greenhouse | Yes (`first_published`) | httpx only — ionq.com/careers is a skin over Greenhouse (board token `ionq`), `?content=true` inlines all 99 descriptions in one request; about 40% non-U.S. (Oxford UK 22, Geneva, Seoul, Toronto…); quantum-computing watchlist |
 | dwave | D-Wave Quantum | rippling | Yes (`createdOn`, detail record only) | httpx only — Rippling ATS public board API (flat list + per-job record, §5.23); 37 jobs after merging per-location duplicate rows; every job's detail fetched; quantum-computing watchlist |
 | international | International Motors | icims_attract | Yes (`posted_date`, same value as the job page's JSON-LD `datePosted`) | httpx only — same iCIMS "Attract" `/api/jobs` widget as Rivian (§5.16); full description inline; pay from custom `tags6`/`tags7` via `pay_paths` (172 jobs, all US) |
+| mobileye | Mobileye | lever | Yes (`createdAt`) | httpx only — public Lever **EU** postings API (`api.eu.lever.co/v0/postings/mobileye`; the US host 404s), structured `country` + `workplaceType`; 166 jobs, only 2 U.S. (Detroit) at onboarding |
 
 Adapter mix (84 entries): workday ×16, greenhouse ×13, successfactors_rmk ×8, ashby ×6, oracle_hcm ×5,
 lever ×4, eightfold ×4, unsupported ×4, html_paginated ×3, phenom ×2, adp_recruiting ×2, stealth_html ×2,

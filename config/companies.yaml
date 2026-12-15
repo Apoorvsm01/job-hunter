@@ -2507,3 +2507,25 @@ companies:
         department: data.categories.0.name
         employment_type: data.employment_type
         posted_at: data.posted_date
+  - key: mobileye
+    company: Mobileye
+    adapter: lever
+    platform: lever
+    config:
+      # jobs.eu.lever.co/mobileye: Lever's EU instance, so the public postings API is
+      # api.eu.lever.co (the US host api.lever.co returns 404 for this tenant). Plain httpx,
+      # no cookies. 166 postings at onboarding, mostly Israel, only 2 with country US (both
+      # Detroit), including sample job 7de4df6f-46b4-4804-8ab3-08811de2e99b ("Integration
+      # Engineer"). Same description/lists/additional split, `createdAt` date and structured
+      # `country` as the zoox entry above; no posting carries salaryRange for the US jobs.
+      list_url: https://api.eu.lever.co/v0/postings/mobileye?mode=json
+      listing_description_path: [description, lists, additional]
+      fields:
+        id: id
+        title: text
+        url: hostedUrl
+        location: categories.location
+        department: categories.department
+        employment_type: categories.commitment
+        work_arrangement: workplaceType
+        posted_at: createdAt
