@@ -1,3 +1,5 @@
+import pytest
+
 from job_hunter.models import SponsorshipStatus
 from job_hunter.sponsorship import evaluate_sponsorship
 
@@ -169,10 +171,71 @@ def test_unavailable_wording_and_citizenship_only_are_not_available():
 
 def test_citizenship_alternatives_or_preference_stay_unmentioned():
     examples = [
-        "Must be a U.S. citizen or permanent resident.",
-        "Must be a U.S. citizen/green card holder.",
         "U.S. citizenship preferred.",
-        "United States Citizenship required or permanent residency is required.",
+        "Must be a U.S. citizen or otherwise authorized to work in the United States.",
+        "Applicants must be a U.S. person or eligible to obtain an export license.",
+        "This role may require licensing for compliance with export controls.",
     ]
     for text in examples:
         assert evaluate_sponsorship(text).status == SponsorshipStatus.UNMENTIONED, text
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "We do not anticipate providing employment related work sponsorship for this position (e.g., H-1B status)",
+        "International does not anticipate providing employment related work sponsorship for this position",
+        "Applicants must be authorized to work in the US without employment visa or other sponsorship",
+        "Must be legally authorized to work in the U.S. without company sponsorship.",
+        "Legally able to work in the U.S. without requirement for any type of visa sponsorship/transfer",
+        "authorization to work permanently in the United States for any employer without requiring a visa transfer or visa sponsorship",
+        "Caterpillar is not currently hiring individuals for this position who now or in the future require sponsorship for employment visa status",
+        "Foreign national applicants that require or will require sponsorship will not be considered.",
+        "*Visa Sponsorship is NOT provided for this specific role *",
+        "Visa sponsorship is not being offered for this role.",
+        "Visa Sponsorship: Not Offered",
+        "Skydio does not currently offer employment-based visa or permanent residency sponsorship for this role.",
+        "GM DOES NOT PROVIDE IMMIGRATION-RELATED SPONSORHOP FOR THIS ROLE",
+        "This position is not eligible now or in the future for Visa sponsorship",
+        "This position does not qualify for VISA Sponsorship.",
+        "Visa sponsorship is not&nbsp; available for this position.",
+        "*THIS POSITION NOW OR IN THE FUTURE WILL NOT BE SPONSORED*",
+        "Visa sponsorship will not be available for this position.",
+        "Uber is not able to provide any visa sponsorships for this role",
+        "Caterpillar is not currently sponsoring employment visas for this position.",
+        "****This role does not include visa sponsorship****",
+    ],
+)
+def test_denial_wordings_seen_in_stored_postings(text):
+    assert evaluate_sponsorship(text).status is SponsorshipStatus.NOT_AVAILABLE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Lucid may but is not obligated to sponsor foreign national employees.",
+        "Able to work without supervision. Visa sponsorship is available.",
+        "We do not offer relocation. Visa sponsorship is available.",
+    ],
+)
+def test_nearby_negations_do_not_imply_a_denial(text):
+    assert evaluate_sponsorship(text).status is not SponsorshipStatus.NOT_AVAILABLE
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Must be a U.S. Citizen Must hold or be eligible to obtain a U.S. security clearance",
+        "Must be a U.S. citizen or permanent resident.",
+        "Must be a U.S. citizen/green card holder.",
+        "Employment with IonQ is contingent on either verifying \u201cU.S. Person\u201d (e.g., U.S. citizen) status",
+        "candidates must be a U.S. citizen or national, U.S. permanent resident (i.e., current Green Card holder)",
+        "requires the successful candidate to be a U.S. Person (U.S. citizen, U.S. permanent resident)",
+        "All applicants must be U.S. persons within the meaning of ITAR.",
+        "U.S. citizenship or Green Card is required.",
+        "U.S. citizenship or permanent resident status, Green Card, is required.",
+        "Employment is contingent upon verification of U.S. person status.",
+    ],
+)
+def test_us_person_only_roles_are_not_available(text):
+    assert evaluate_sponsorship(text).status is SponsorshipStatus.NOT_AVAILABLE

@@ -632,3 +632,80 @@ async def test_missing_expected_listing_field_raises_a_warning(tmp_path):
         result = await Collector(settings, [company], CandidateProfile()).search(include_seen=True)
     [health] = result.source_health
     assert health.status.value == "warning" and "department filled for 0/12 listing items" in health.message
+
+
+class _DetailDateAdapter(_ArrangementAdapter):
+    """Detail-only posting date (schema.org `datePosted`, e.g. Nikon SLM): the listing has none."""
+
+    async def fetch_summaries(self):
+        return [s.model_copy(update={"posted_at": None}) for s in await super().fetch_summaries()]
+
+    async def fetch_detail(self, summary):
+        return JobDetail(description="d", posted_at=datetime.now(UTC).replace(microsecond=0))
+
+
+async def test_detail_posted_date_survives_a_run_that_skips_the_detail(tmp_path):
+    database = tmp_path / "jobs.sqlite3"
+    await _search(tmp_path, _DetailDateAdapter)
+    with Storage(database) as storage:
+        first = storage.get_job("fake", "j1")["posted_at"]
+    assert first
+    await _search(tmp_path, _DetailDateAdapter)
+    with Storage(database) as storage:
+        assert storage.get_job("fake", "j1")["posted_at"] == first
+
+
+class _DetailOnlyFieldsAdapter(_ArrangementAdapter):
+    """Listing says "2 Locations"; only the detail page names the place, type and arrangement."""
+
+    listing_location = "2 Locations"
+    listing_date = datetime.now(UTC).replace(microsecond=0) - timedelta(days=1)
+
+    async def fetch_summaries(self):
+        return [
+            s.model_copy(update={
+                "location_raw": _DetailOnlyFieldsAdapter.listing_location,
+                "work_arrangement": WorkArrangement.UNKNOWN,
+                "posted_at": _DetailOnlyFieldsAdapter.listing_date,
+                "city": None,
+                "state": None,
+                "country": None,
+            })
+            for s in await super().fetch_summaries()
+        ]
+
+    async def fetch_detail(self, summary):
+        return JobDetail(
+            description="d",
+            location_raw="Austin, TX, United States",
+            city="Austin",
+            work_arrangement=WorkArrangement.HYBRID,
+            employment_type="Full time",
+            posted_at=datetime.now(UTC).replace(microsecond=0),
+        )
+
+
+_KEPT = ("us_eligible", "state", "city", "work_arrangement", "employment_type", "posted_at", "location_evidence")
+
+
+async def _stored_row(tmp_path):
+    await _search(tmp_path, _DetailOnlyFieldsAdapter)
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        row = storage.get_job("fake", "j1")
+        return {key: row[key] for key in _KEPT}
+
+
+async def test_detail_only_fields_survive_a_run_that_skips_the_detail(tmp_path):
+    _DetailOnlyFieldsAdapter.listing_location = "2 Locations"
+    first = await _stored_row(tmp_path)
+    assert first["us_eligible"] and first["employment_type"] == "Full time"
+    assert first["work_arrangement"] == "hybrid" and first["city"] == "Austin"
+    assert await _stored_row(tmp_path) == first
+    assert await _stored_row(tmp_path) == first
+
+
+async def test_a_changed_listing_value_wins_over_the_remembered_detail_value(tmp_path):
+    _DetailOnlyFieldsAdapter.listing_location = "2 Locations"
+    assert (await _stored_row(tmp_path))["us_eligible"]
+    _DetailOnlyFieldsAdapter.listing_location = "Pune, India"
+    assert not (await _stored_row(tmp_path))["us_eligible"]

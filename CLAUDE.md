@@ -162,6 +162,12 @@ ranked `SearchResult` JSON.
   early-pagination-stop from falsely closing jobs it simply stopped looking for. See
   `docs/SPEC.md` §12.
 
+  **A run that skips a detail fetch must reach the same answer as the run that made it.** Anything only the
+  detail page states (date, employment type, the location used for eligibility, arrangement) must be carried
+  forward: `extras["from_detail"]` holds `{field: [listing value, detail value]}` and is reused while the
+  listing value is unchanged. Without this, later runs erased dates (so old jobs passed the recency filter).
+  A new `JobDetail` field needs the same treatment.
+
   On any listing failure (`RateLimitError` from a terminal 429/WAF, a timeout, or another
   exception) it keeps `adapter.kept` and records a `warning` `SourceHealth` with `failure_kind`
   (`rate_limited`/`timeout`), `http_status`, `retry_after_seconds` — no `mark_missing`, count

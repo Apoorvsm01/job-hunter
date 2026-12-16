@@ -24,7 +24,9 @@ from job_hunter.adapters.paylocity import PaylocityAdapter
 from job_hunter.adapters.successfactors_rmk_v2 import SuccessFactorsRmkV2Adapter
 from job_hunter.adapters.ultipro import UltiProAdapter
 from job_hunter.config import CollectionConfig, CompanyConfig
+from job_hunter.extras import salary_source_text
 from job_hunter.models import JobSummary
+from job_hunter.salary import evaluate_salary
 
 
 def _summary(raw=None):
@@ -126,3 +128,14 @@ async def test_paylocity_keeps_every_other_labelled_section(monkeypatch):
     d = await _detail(PaylocityAdapter, {}, payload={}, text=html, monkeypatch=monkeypatch)
     assert d.employment_type == "Full-Time"
     assert d.extras == {"Job Type": "Full-Time", "Location": "Remote"}
+
+
+def test_salary_token_outside_the_description_is_pay_text():
+    """Danfoss keeps the range in its own labelled field, not in the job description."""
+    from job_hunter.adapters.successfactors_rmk_v2 import _pay_text
+
+    tokens = {"job description": "Build things.", "annual salary range": "USD 79,000-115,000"}
+    text = salary_source_text("Build things.", {"detail": {"pay_text": _pay_text(tokens)}})
+    decision = evaluate_salary(text)
+    assert (decision.min_value, decision.max_value) == (79000, 115000)
+    assert _pay_text({"job title": "Engineer"}) is None
