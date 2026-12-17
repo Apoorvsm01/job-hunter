@@ -1,3 +1,5 @@
+import pytest
+
 from job_hunter.salary import evaluate_salary
 
 
@@ -143,3 +145,22 @@ def test_multi_range_posts_span_every_range_in_one_passage_but_not_unrelated_one
     # a typo'd later range never overrides a good first one
     typo = evaluate_salary("$100,000 - $120,000 or $130,000- $145,00")
     assert (typo.min_value, typo.max_value) == (100000.0, 120000.0)
+
+
+@pytest.mark.parametrize(
+    ("text", "low", "high"),
+    [
+        ("Pay range is 75,000.00 - 139,400.00 USD Annual.", 75000, 139400),
+        ("Annual salary: 100,000 - 110,000 USDCOMPANY DESCRIPTION", 100000, 110000),
+        ("Base Pay Range (Annual) 96,333.00 - 120,416.00 - 144,499.00 USD Annual", 96333, 144499),
+        ("Pay Ranges: 69,500 - $110,900 USD Annual", 69500, 110900),
+    ],
+)
+def test_range_with_trailing_currency_only(text, low, high):
+    decision = evaluate_salary(text)
+    assert (decision.min_value, decision.max_value) == (low, high)
+
+
+@pytest.mark.parametrize("text", ["100,000 - 200,000 units", "167,000 - 230,000 CAD per year"])
+def test_range_without_usd_is_not_pay(text):
+    assert evaluate_salary(text).min_value is None

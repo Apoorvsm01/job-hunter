@@ -15,6 +15,7 @@ from pydantic import ValidationError
 
 from . import resume_source
 from .adapters import adapter_class
+from .adapters.base import source_client
 from .applications_export import write_applications_exports
 from .atomic import atomic_write_text
 from .cleanup import CleanupResult, run_cleanup
@@ -373,9 +374,11 @@ async def _source_test(key: str) -> int:
 
     settings = load_settings()
     companies = select_companies(load_companies(), key)
-    async with httpx.AsyncClient(
-        timeout=settings.collection.timeout_seconds, follow_redirects=True
-    ) as client:
+    options = {"timeout": settings.collection.timeout_seconds, "follow_redirects": True}
+    async with (
+        httpx.AsyncClient(**options) as shared,
+        source_client(companies[0], shared, **options) as client,
+    ):
         adapter = adapter_class(companies[0].adapter)(companies[0], client, settings.collection)
         health = await adapter.healthcheck()
     print(_json(health.model_dump(mode="json")))

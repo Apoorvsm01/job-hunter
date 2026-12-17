@@ -140,6 +140,10 @@ ranked `SearchResult` JSON.
   to row count, and audit `us_eligible=0` location strings for real U.S. places (that is how the
   `)`/`;` state-boundary gap in `location.py` was found).
 
+  `CERTIFICATE_VERIFY_FAILED` on a site that opens in a browser usually means the server omits its
+  intermediate certificate (Harman): set `extra_ca_file` to that PEM (`base.source_client`), never
+  turn verification off.
+
   Other lessons: a static frontend Bearer token embedded in plain HTML (not from a login endpoint)
   is safe to reuse, same category as Ashby's public key (`bosch.py`). When one CSS class holds
   several different fields' values, match by an adjacent label's text, not `:nth-of-type`
@@ -162,6 +166,12 @@ ranked `SearchResult` JSON.
   early-pagination-stop from falsely closing jobs it simply stopped looking for. See
   `docs/SPEC.md` §12.
 
+  **A run that skips a detail fetch must reach the same answer as the run that made it.** Anything only the
+  detail page states (date, employment type, the location used for eligibility, arrangement) must be carried
+  forward: `extras["from_detail"]` holds `{field: [listing value, detail value]}` and is reused while the
+  listing value is unchanged. Without this, later runs erased dates (so old jobs passed the recency filter).
+  A new `JobDetail` field needs the same treatment.
+
   On any listing failure (`RateLimitError` from a terminal 429/WAF, a timeout, or another
   exception) it keeps `adapter.kept` and records a `warning` `SourceHealth` with `failure_kind`
   (`rate_limited`/`timeout`), `http_status`, `retry_after_seconds` — no `mark_missing`, count
@@ -170,7 +180,7 @@ ranked `SearchResult` JSON.
 
 - **`location.py`** — `evaluate_location` → `LocationDecision` (`us_eligible`, `confidence`,
   `evidence`). Precedence: structured country/state fields → "remote in the U.S." phrasing → U.S.
-  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list → bare
+  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list (a whole "City, Region, CC" entry such as "Toronto, ON, CA" or "Barcelona, CT, ES" never counts as a state) → bare
   "remote" with no U.S. evidence rejected as low-confidence. This ordering prevents ambiguous
   multi-location/remote postings from being mis-included/excluded — read the comments before
   reordering.

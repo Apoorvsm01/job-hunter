@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 
 from .adapters import adapter_class
-from .adapters.base import ListingTimeout, RateLimitError
+from .adapters.base import ListingTimeout, RateLimitError, source_client
 from .config import CandidateProfile, CompanyConfig, Settings
 from .extras import build_extras, compact_extras, description_keys, salary_source_text
 from .health import detect_count_anomaly, detect_field_coverage
@@ -24,6 +24,7 @@ from .models import (
     SearchResult,
     SearchSummary,
     SourceHealth,
+    WorkArrangement,
 )
 from .normalizer import description_hash
 from .prefilter import is_recent, passes_prefilter, passes_recency
@@ -67,15 +68,63 @@ def _job_extras(summary, detail, prior, config) -> dict | None:
     """`jobs.extras` (see extras.py): the listing item is re-captured every run (it is already in
     hand); the detail payload only when a detail was fetched this run, otherwise the stored one is
     kept so a no-refetch run never discards it."""
-    stored: dict = {}
-    if prior is not None and prior["extras"]:
-        try:
-            stored = json.loads(prior["extras"])
-        except ValueError:
-            stored = {}
+    stored = _stored_extras(prior)
     listing = compact_extras(summary.raw, skip_keys=description_keys(config))
     detail_part = (detail.extras if detail and detail.extras else None) or (stored.get("detail") if not detail else None)
-    return build_extras(listing, detail_part)
+    extras = build_extras(listing, detail_part)
+    from_detail = _from_detail(summary, detail, prior)
+    if from_detail:
+        extras = {**(extras or {}), "from_detail": from_detail}
+    return extras
+
+
+def _stored_extras(prior) -> dict:
+    if prior is None or not prior["extras"]:
+        return {}
+    try:
+        return json.loads(prior["extras"])
+    except ValueError:
+        return {}
+
+
+def _plain(value):
+    """A summary/detail value as JSON stores it; "unknown" arrangement counts as no value."""
+    if isinstance(value, datetime):
+        return value.isoformat()
+    value = getattr(value, "value", value)
+    return None if value in ("", "unknown") else value
+
+
+# Fields a detail page can state differently from (or in addition to) the listing.
+_DETAIL_FIELDS = ("location_raw", "city", "state", "country", "work_arrangement", "posted_at")
+
+
+def _from_detail(summary, detail, prior) -> dict:
+    """`{field: [listing value, detail value]}`, kept in `extras["from_detail"]` so a run that
+    skips the detail fetch reaches the same answer as the run that made it."""
+    if detail is None:
+        return _stored_extras(prior).get("from_detail") or {}
+    record = {}
+    for name in _DETAIL_FIELDS:
+        listed, found = _plain(getattr(summary, name)), _plain(getattr(detail, name))
+        # location_raw is recorded even when the detail has none: it says which listing location
+        # the stored country/state were resolved for.
+        if (name == "location_raw" and listed is not None) or (found is not None and found != listed):
+            record[name] = [listed, found]
+    return record
+
+
+def _resolved(name, summary, detail, record):
+    """This run's detail, else what an earlier detail said for this same listing value, else the
+    listing."""
+    found = getattr(detail, name) if detail else None
+    if _plain(found) is not None:
+        return found
+    listed = getattr(summary, name)
+    remembered = record.get(name)
+    if detail is None and remembered and remembered[0] == _plain(listed):
+        return remembered[1] or listed
+    return listed
 
 
 class Collector:
@@ -111,20 +160,22 @@ class Collector:
         )
         timeout = httpx.Timeout(self.settings.collection.timeout_seconds)
         semaphore = asyncio.Semaphore(self.settings.collection.max_concurrent_sources)
+        client_options = {
+            "timeout": timeout,
+            "limits": limits,
+            "follow_redirects": True,
+            "headers": {"User-Agent": self.settings.collection.user_agent},
+        }
         with Storage(self.settings.database_path) as storage:
             storage.begin_run(run_id, started)
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                limits=limits,
-                follow_redirects=True,
-                headers={"User-Agent": self.settings.collection.user_agent},
-            ) as client:
+            async with httpx.AsyncClient(**client_options) as client:
 
                 async def _tracked(company: CompanyConfig):
-                    outcome = await self._collect_source(
-                        company, client, storage, semaphore, refresh_details,
-                        progress=progress, stop_event=stop_event,
-                    )
+                    async with source_client(company, client, **client_options) as own:
+                        outcome = await self._collect_source(
+                            company, own, storage, semaphore, refresh_details,
+                            progress=progress, stop_event=stop_event,
+                        )
                     if progress is not None and outcome[0] is not None:
                         progress("done", company.key, outcome[0])
                     return outcome
@@ -357,44 +408,30 @@ class Collector:
                     # "IN" (Indiana vs. India) with nothing else to disambiguate it. Same
                     # reuse-what-a-prior-detail-fetch-already-resolved pattern as
                     # `description` below.
-                    prior_country = prior["country"] if prior else None
-                    prior_state = prior["state"] if prior else None
-                    initial = evaluate_location(
-                        summary.location_raw,
-                        country=summary.country or prior_country,
-                        state=summary.state or prior_state,
-                        arrangement=summary.work_arrangement,
-                    )
+                    record = _from_detail(summary, detail, prior)
+
+                    # A listing location that changed since the detail was read makes the
+                    # stored country/state stale.
+                    seen = record.get("location_raw")
+                    moved = detail is None and seen and seen[0] != _plain(summary.location_raw)
+                    # With a record, the detail's own country/state are remembered in it; the
+                    # stored columns are only a fallback for rows saved before records existed.
+                    stored = prior if prior and not seen else None
+                    prior_country = stored["country"] if stored else None
+                    prior_state = stored["state"] if stored else None
+                    arrangement = _resolved("work_arrangement", summary, detail, record)
+                    if _plain(arrangement) is None and prior and not moved:
+                        arrangement = WorkArrangement(prior["work_arrangement"] or "unknown")
                     description = detail.description if detail else (prior["description"] if prior else None)
                     sponsorship = evaluate_sponsorship(description)
                     job_extras = _job_extras(summary, detail, prior, company.config)
                     salary = evaluate_salary(salary_source_text(description, job_extras))
-                    decision = (
-                        evaluate_location(
-                            (
-                                detail.location_raw
-                                if detail and detail.location_raw
-                                else summary.location_raw
-                            ),
-                            country=(
-                                detail.country
-                                if detail and detail.country
-                                else (summary.country or prior_country)
-                            ),
-                            state=(
-                                detail.state
-                                if detail and detail.state
-                                else (summary.state or prior_state)
-                            ),
-                            description=description,
-                            arrangement=(
-                                detail.work_arrangement
-                                if detail and detail.work_arrangement
-                                else summary.work_arrangement
-                            ),
-                        )
-                        if detail
-                        else initial
+                    decision = evaluate_location(
+                        _resolved("location_raw", summary, detail, record),
+                        country=_resolved("country", summary, detail, record) or prior_country,
+                        state=_resolved("state", summary, detail, record) or prior_state,
+                        description=description,
+                        arrangement=arrangement,
                     )
                     values = summary.model_dump(exclude={"raw"})
                     values.update(
@@ -404,11 +441,16 @@ class Collector:
                             detail.department if detail and detail.department
                             else (summary.department or (prior["department"] if prior else None))
                         ),
-                        city=(detail.city if detail and detail.city else summary.city),
+                        city=_resolved("city", summary, detail, record) or (prior["city"] if prior and not moved else None),
+                        employment_type=(
+                            (detail.employment_type if detail else None)
+                            or summary.employment_type
+                            or (prior["employment_type"] if prior else None)
+                        ),
                         state=decision.state or summary.state,
                         country=decision.country or summary.country,
                         work_arrangement=decision.arrangement,
-                        posted_at=(detail.posted_at if detail and detail.posted_at else summary.posted_at),
+                        posted_at=_resolved("posted_at", summary, detail, record) or (prior["posted_at"] if prior else None),
                     )
                     job = Job(
                         **values,

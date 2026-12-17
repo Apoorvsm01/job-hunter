@@ -42,6 +42,7 @@ _INVISIBLE = re.compile("[\u200b\u200c\u200d\u2060\ufeff]")
 
 # Never ends in a comma: "$240,000," (a sentence comma) must not be part of the number.
 _NUM = r"\d(?:[\d,]*\d)?(?:\.\d+)?"
+_GROUPED = r"\d{1,3}(?:,\d{3})+(?:\.\d+)?"
 # After a number (and an optional "K"): reject a trailing digit or a magnitude word, so
 # "$98 billion", "$300M" or "$100K to $10M+" (company size/spend boilerplate) never reads as pay.
 _END = r"(?:\s?[kK]\b)?(?!\d|\s?(?:[MmBb]\b|million|billion|bn\b))"
@@ -62,6 +63,9 @@ _RANGE = re.compile(
     # "100,000 - 200,000" (not obviously money) still never matches.
     rf"|(?<![\w$.,]){_NUM}{_END}\s*USD\s*(?:-|–|—|~|to)\s*(?:USD\s*)?{_NUM}{_END}(?:\s*USD\b)?"
     rf"|\bUSD\s*{_NUM}{_END}\s*(?:-|–|—|~|to)\s*(?:USD\s*)?{_NUM}{_END}"
+    # Currency only after the range ("75,000.00 - 139,400.00 USD", Roche/J&J), optionally
+    # with a midpoint ("96,333 - 120,416 - 144,499 USD", Slate). Thousands separators required.
+    rf"|(?<![\w$.,]){_GROUPED}\s*(?:-|–|—)\s*(?:{_GROUPED}\s*(?:-|–|—)\s*)?(?:\$\s?)?{_GROUPED}\s*(?-i:USD(?![a-z]))"
     rf"|\bbetween\s+{_FIRST}(?:\s*{_UNIT_WORDS})?\s+and\s+(?:USD\s*)?{_FIRST}(?:\s*{_UNIT_WORDS})?",
     re.I,
 )
@@ -136,7 +140,7 @@ def evaluate_salary(description: str | None) -> SalaryDecision:
         if len(numbers) < 2:
             continue
         low = _value(*numbers[0])
-        high = _value(*numbers[1])
+        high = _value(*numbers[-1])  # last, so a midpoint is never the top
         if numbers[0][1] and not numbers[1][1] and high < 1000:
             high *= 1000  # "$130k-180" means 130k to 180k
         if low == 0 and high == 0:

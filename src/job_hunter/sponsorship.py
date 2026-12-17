@@ -41,6 +41,7 @@ this boilerplate recurs across unrelated companies/roles, not just these two:
 
 from __future__ import annotations
 
+import html
 import re
 from dataclasses import dataclass
 
@@ -59,7 +60,6 @@ _NOT_AVAILABLE = [
         r"does not sponsor",
         r"we do not sponsor",
         r"no visa sponsorship",
-        r"not (?:currently )?(?:provide|offer).{0,40}sponsorship",
         r"unable to sponsor",
         # "unavailable" (no "is not") covers e.g. "Future sponsorship for work
         # authorization unavailable" — the wording above only names "employment visa status".
@@ -73,17 +73,49 @@ _NOT_AVAILABLE = [
         # blanket denial phrased as "not open for", distinct from every "not
         # available"/"does not offer" wording above.
         r"not open (?:for|to)\b.{0,20}sponsorship",
+        # Negated verb, with words in between: "do not anticipate providing employment
+        # related work sponsorship" (International), "does not currently offer ...
+        # sponsorship" (Skydio), GM's "SPONSORHOP" typo. Bounded to one sentence.
+        r"(?:\bnot|cannot) (?:(?:currently|anticipate|expect to|plan to|intend to) )*(?:be )?"
+        r"(?:provid(?:e|ed|ing)|offer(?:ed|ing)?)\b(?:u\.s\.|[^.;!?]){0,80}?sponsor(?:ship|hop)",
+        r"sponsorship (?:is |will )?not (?:be )?(?:being )?(?:provided|offered)\b",
+        r"sponsorship\s*:\s*not (?:offered|provided|available)\b",
+        # "authorized to work in the U.S. without employment visa or other sponsorship"
+        # (Schaeffler, Danfoss, Aptiv, Molex). "u.s." is allowed inside the sentence.
+        r"(?:authori[sz](?:ed|ation)|eligible|able|right) to work(?:u\.s\.|[^.;!?]){0,100}?"
+        r"\bwithout\b[^.;!?]{0,80}?sponsorship",
+        r"not (?:currently )?hiring (?:individuals|candidates|applicants)[^.;!?]{0,100}?"
+        r"require[^.;!?]{0,20}?sponsorship",
+        r"require sponsorship will not be considered",
+        r"not (?:be )?eligible now or in the future for.{0,40}?sponsorship",
+        r"(?:does|will) not qualify for.{0,20}?sponsorship",
+        r"\b(?:will not|not now or in the future)[^.;!?]{0,20}?\bbe(?:ing)? sponsored\b",
+        r"sponsorship[^.;!?]{0,60}?\bwill not be (?:available|supported)\b",
+        r"not able to provide[^.;!?]{0,30}?sponsorship",
+        r"does not include (?:visa )?sponsorship",
+        r"not currently sponsoring (?:employment )?visas",
+        r"not available for (?:visa )?sponsorship",
+        r"not eligible, now or in the future,? for.{0,40}?sponsorship",
+        r"does not offer employer-sponsored",
         # Export-control licensing implies a "U.S. persons only" restriction in practice —
         # see module docstring. Requires both the regulation citation *and* a nearby
         # "export license/authorization required" clause, not a bare ITAR/EAR mention.
         r"(?:international traffic in arms regulations|export administration regulations)"
         r"\s*\((?:itar|ear)\).{0,400}?(?:may be required to obtain|must obtain|require[sd]?)"
         r".{0,20}?(?:an )?export (?:licen[sc]e|authorization)",
-        # Citizenship-only roles can't sponsor anyone. Firm phrasing only ("preferred" never
-        # matches), and not when citizenship is one alternative among several ("U.S. citizen
-        # or permanent resident", "citizen/GC") — those don't say a visa is off the table.
-        r"must be a (?:u\.?s\.?|united states) citizen\b(?!\s*(?:or\b|and/or\b|/|,\s*(?:or\s+)?(?:a\s+)?(?:lawful|permanent|green)))",
-        r"(?:u\.?s\.?|united states) citizenship (?:is )?required\b(?!\s*(?:or\b|and/or\b|/))",
+        # "U.S. persons only" (citizen or permanent resident, sometimes refugee/asylee) leaves
+        # no room for a work visa. Mandatory wording only: "preferred" never matches, and
+        # neither does a rule that also admits others ("or otherwise authorized to work",
+        # "or eligible to obtain a license").
+        r"must be (?:an? )?[\"“]?(?:u\.?s\.?|united states)[\"”]?[ -](?:citizen|national|person)"
+        r"(?!(?:u\.s\.|(?!\bmust\b)[^.;!?]){0,160}?\bor (?:otherwise|(?:be )?(?:legally )?"
+        r"(?:authori[sz]ed|eligible) to))",
+        r"\brequire[sd]?\b[^.;!?]{0,60}?\bto be (?:a )?[\"“]?u\.?s\.? person",
+        r"contingent (?:up)?on[^.;!?]{0,40}?verif\w*(?: of)? [\"“]?u\.?s\.? person",
+        r"(?:u\.?s\.?|united states) citizenship"
+        r"(?:(?: or |/| and/or )(?:u\.?s\.? )?(?:lawful )?"
+        r"(?:permanent resident(?: status)?|permanent residency|green card(?: holder)?)"
+        r"(?:, green card,)?)? (?:is )?required\b(?!\s*(?:or\b|and/or\b|/))",
         # Sponsorship offered only to existing employees already holding a company visa —
         # not available to an external applicant. See module docstring.
         r"sponsorship (?:will only|is only) be (?:open|available|offered) to "
@@ -134,7 +166,7 @@ def evaluate_sponsorship(description: str | None) -> SponsorshipDecision:
     # available") leaves double spaces behind — confirmed as a real live miss on Ford's
     # own "Visa sponsorship is <strong>not</strong> available" wording — so whitespace
     # is also collapsed, since every pattern below assumes single-space-separated words.
-    text = " ".join(_TAG.sub(" ", description or "").split())
+    text = " ".join(html.unescape(_TAG.sub(" ", description or "")).split())
     not_available = _first_match(text, _NOT_AVAILABLE)
     if not_available:
         return SponsorshipDecision(SponsorshipStatus.NOT_AVAILABLE, not_available)

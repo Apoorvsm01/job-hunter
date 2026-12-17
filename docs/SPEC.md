@@ -325,7 +325,7 @@ that's a cost paid once per company, not per search.
 | magna | Magna International | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API (1,379 jobs); front end is Workday's newer `myworkdaysite.com/recruiting/<tenant>/<site>` shape rather than the older `wdN.myworkdayjobs.com/<site>` one, native CXS host unaffected |
 | aptiv | Aptiv | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (729 jobs) |
 | stoneridge | Stoneridge | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (72 jobs) |
-| autodesk | Autodesk | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (423 jobs) |
+| autodesk | Autodesk | eightfold | Yes (`creationTs`; `postedTs` is re-stamped, so unused) | httpx only — public Eightfold pcsx API on jobs.autodesk.com (moved from Workday 2026-12), U.S. facet, 163 jobs |
 | daimler_trucks | Daimler Truck North America | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (72 jobs) |
 | slate | Slate Motors | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API (119 jobs); tenant slug `recar` is an unrelated legal-entity name, not a different company (confirmed via the sample job) |
 | subaru | Subaru of America | oracle_hcm | Yes (`PostedDate`) | httpx only — same Oracle Fusion Recruiting Cloud platform as ford/denso, different tenant host/siteNumber (60 jobs) |

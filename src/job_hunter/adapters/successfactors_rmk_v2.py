@@ -4,7 +4,7 @@ from datetime import UTC, datetime
 
 from selectolax.parser import HTMLParser
 
-from ..extras import compact_extras
+from ..extras import PAY_TEXT_KEY, compact_extras
 from ..models import JobDetail, JobSummary
 from ..normalizer import fallback_job_id, normalize_text
 from .base import JobAdapter, SchemaError
@@ -135,11 +135,22 @@ class SuccessFactorsRmkV2Adapter(JobAdapter):
                     description = text
                     break
         # The page's other labelled fields (the same label -> value tokens the description came from).
+        extras = compact_extras(tokens, skip_keys=("job description",))
+        pay_text = _pay_text(tokens)
+        if pay_text:
+            extras[PAY_TEXT_KEY] = pay_text
         return JobDetail(
             description=description,
             posted_at=None,
-            extras=compact_extras(tokens, skip_keys=("job description",)) or None,
+            extras=extras or None,
         )
+
+
+def _pay_text(tokens: dict[str, str]) -> str | None:
+    """Pay kept in its own labelled field (Danfoss: "Annual Salary Range") rather than in the
+    description; `extras.salary_source_text` feeds it to the salary parser."""
+    parts = [f"{label}: {value}" for label, value in tokens.items() if "salary" in label and value]
+    return "\n".join(parts) or None
 
 
 def _parse_job_layout_tokens(html: str) -> dict[str, str]:

@@ -211,9 +211,40 @@ def _ambiguous_code_is_country_marker(
     )
 
 
+# Country codes that are never a U.S. state abbreviation (the colliding ones are in
+# `_AMBIGUOUS_STATE_COUNTRY_CODES`).
+_FOREIGN_CODES = frozenset(
+    "AE AT AU BE BG BR CH CN CZ DK EE ES FI FR GB GR HK HR HU IE IT JP KR LT LU LV MX MY NL NO "  # noqa: SIM905
+    "NZ PH PL PT RO RS SE SG SI SK TH TR TW UA UK VN ZA".split()
+)
+# A whole location entry shaped "City, Region, CC" (Eightfold's standardizedLocations, and
+# SuccessFactors with no zip): "Toronto, ON, CA", "Barcelona, CT, ES", "Pune, MH, IN".
+_CITY_REGION_COUNTRY = re.compile(r"^\s*[^,]{3,},\s*([A-Z0-9]{1,3}),\s*([A-Z]{2})\s*$")
+
+
+def _is_foreign_entry(entry: str) -> bool:
+    match = _CITY_REGION_COUNTRY.match(entry)
+    if not match:
+        return False
+    region, country = match.groups()
+    if country in _FOREIGN_CODES:
+        return True
+    # "CA"/"IN"/"DE" are also states: only a region that is not itself a state proves a country
+    # ("Remote, NY, CA" is a list of two states).
+    return country in _AMBIGUOUS_STATE_COUNTRY_CODES and region not in STATES
+
+
+def _without_foreign_entries(text: str) -> str:
+    """`text` with each foreign "City, Region, CC" entry blanked, so neither its region nor its
+    country code can read as a U.S. state; sibling entries and separators are kept."""
+    parts = re.split(f"({_LOCATION_SEPARATORS.pattern})", text)
+    return "".join("" if _is_foreign_entry(part) else part for part in parts)
+
+
 def _state_match(
     text: str, *, structured_country: str | None = None
 ) -> tuple[str | None, str | None]:
+    text = _without_foreign_entries(text)
     for abbreviation, name in STATES.items():
         if re.search(rf"(?<![A-Za-z]){re.escape(name)}(?![A-Za-z])", text, re.I):
             return abbreviation, name

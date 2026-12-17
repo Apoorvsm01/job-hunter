@@ -3,7 +3,7 @@
 Each adapter maps a handful of fields by hand (title, location, description, ...) and everything
 else in the response used to be discarded — so a later "we should have kept X" (a deadline, a
 job family, a requisition type) meant re-fetching every job's detail. `jobs.extras` keeps the rest:
-`{"listing": {...}, "detail": {...}}`, JSON, display/analysis-only (never a filter, never part of
+`{"listing": {...}, "detail": {...}}` (plus the collector's `"from_detail"` record), JSON, display/analysis-only (never a filter, never part of
 `content_hash`, never in an archive — `Job.extras` is excluded from dumps).
 
 Size is bounded on purpose (descriptions are already 98% of the database): empty values are
