@@ -683,7 +683,9 @@ companies:
       list_url: https://bosch-i3-caas-api.e-spirit.cloud/bosch-i3-prod/bosch-de.jobs.content/_aggrs/get_jobs?avars=%7B%22country%22%3A%5B%22us%22%5D%2C%22sort%22%3A%7B%22releasedDate%22%3A-1%7D%2C%22page_language%22%3A%22en%22%7D
       detail_url: https://bosch-i3-caas-api.e-spirit.cloud/bosch-i3-prod/bosch-de.jobs.content
       detail_base_url: https://jobs.bosch.com/en/job/
-      api_key: 2b760fb7-49ef-4e83-b4ba-9c3a8d185e5e
+      # The key can rotate (2026-12: the old one began answering 401). The current one is in
+      # jobs.bosch.com/en's HTML under `window.EXTERNAL_CONFIG.jobsApi.apiKey`.
+      api_key: 19c815d0-6b97-4c7d-a966-e8cadb1f50ed
       pagesize: 100
       fields:
         id: refNumber
@@ -782,14 +784,28 @@ companies:
       public_base_url: https://stoneridge.wd5.myworkdayjobs.com/en-US/Careers/
   - key: autodesk
     company: Autodesk
-    adapter: workday
-    platform: workday
+    adapter: eightfold
+    platform: eightfold
     config:
-      # autodesk.wd1.myworkdayjobs.com/Ext is already Workday's native candidate-facing
-      # host. Confirmed via plain POST, no cookies (423 total jobs).
-      workday_native: true
-      list_url: https://autodesk.wd1.myworkdayjobs.com/wday/cxs/autodesk/Ext/jobs
-      public_base_url: https://autodesk.wd1.myworkdayjobs.com/en-US/Ext/
+      # 2026-12: Autodesk moved from Workday (autodesk.wd1, now down to 3 leftover postings) to
+      # Eightfold's public pcsx API on jobs.autodesk.com, same shape as deere; robots.txt allows
+      # /careers and /api/pcsx. location=united states + filter_include_remote=1 cuts 535 jobs to
+      # 163; none of the excluded ones named a U.S. location. Dates use creationTs, NOT postedTs
+      # (unlike deere): postedTs is re-stamped (162/163 said December, including jobs open since
+      # September) while creationTs matched the old Workday dates. creationTs can precede the
+      # public posting, so a long-drafted requisition may look older than it is.
+      list_url: https://jobs.autodesk.com/api/pcsx/search
+      detail_url: https://jobs.autodesk.com/api/pcsx/position_details
+      public_base_url: https://jobs.autodesk.com
+      posted_field: creationTs
+      params:
+        domain: autodesk.com
+        location: united states
+        filter_include_remote: 1
+        filter_include_relocation: 0
+      detail_params:
+        domain: autodesk.com
+        hl: en
   - key: daimler_trucks
     company: Daimler Truck North America
     adapter: workday
@@ -2120,6 +2136,11 @@ companies:
       # value class, so the description selector is scoped to avoid it); the JSON-LD has no
       # description. Job ids fall back to a title+location+url hash (the numeric id is only in
       # the URL, not a card attribute).
+      # 2026-12: the server stopped sending its intermediate certificate (browsers fetch it
+      # themselves, Python doesn't), so every request failed CERTIFICATE_VERIFY_FAILED. This adds
+      # that public intermediate for this source only; verification stays on. Remove once the
+      # server sends a full chain again.
+      extra_ca_file: config/certs/sectigo_ov_r36.pem
       list_url: https://jobsearch.harman.com/en_US/careers/SearchJobs/?listFilterMode=1&jobRecordsPerPage=20
       card_selector: article.article--result
       link_selector: .article__header__text__title a

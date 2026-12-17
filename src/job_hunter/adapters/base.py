@@ -1,18 +1,48 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import email.utils
+import logging
 import math
 import random
+import ssl
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import AsyncIterator, Iterable
 from datetime import datetime
 from typing import Any
 
+import certifi
 import httpx
 
 from ..config import CollectionConfig, CompanyConfig
 from ..models import HealthStatus, JobDetail, JobSummary, SourceHealth
+
+
+@contextlib.asynccontextmanager
+async def source_client(
+    company: CompanyConfig, shared: httpx.AsyncClient, **options: Any
+) -> AsyncIterator[httpx.AsyncClient]:
+    """The HTTP client for one source: `shared`, unless the source sets `extra_ca_file`
+    (a server that omits its intermediate certificate). That source alone gets its own client
+    trusting the extra certificate on top of the usual roots; verification stays on. An unreadable
+    file falls back to `shared`, so only that source fails."""
+    path = company.config.get("extra_ca_file")
+    context = None
+    if path:
+        try:
+            context = ssl.create_default_context(cafile=certifi.where())
+            context.load_verify_locations(cafile=path)
+        except (OSError, ssl.SSLError) as exc:
+            logging.getLogger(__name__).warning(
+                "%s: cannot load extra_ca_file %s: %s", company.key, path, exc
+            )
+            context = None
+    if context is None:
+        yield shared
+        return
+    async with httpx.AsyncClient(verify=context, **options) as client:
+        yield client
 
 
 class AdapterError(RuntimeError):

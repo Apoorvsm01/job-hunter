@@ -11,7 +11,7 @@ from uuid import uuid4
 import httpx
 
 from .adapters import adapter_class
-from .adapters.base import ListingTimeout, RateLimitError
+from .adapters.base import ListingTimeout, RateLimitError, source_client
 from .config import CandidateProfile, CompanyConfig, Settings
 from .extras import build_extras, compact_extras, description_keys, salary_source_text
 from .health import detect_count_anomaly, detect_field_coverage
@@ -160,20 +160,22 @@ class Collector:
         )
         timeout = httpx.Timeout(self.settings.collection.timeout_seconds)
         semaphore = asyncio.Semaphore(self.settings.collection.max_concurrent_sources)
+        client_options = {
+            "timeout": timeout,
+            "limits": limits,
+            "follow_redirects": True,
+            "headers": {"User-Agent": self.settings.collection.user_agent},
+        }
         with Storage(self.settings.database_path) as storage:
             storage.begin_run(run_id, started)
-            async with httpx.AsyncClient(
-                timeout=timeout,
-                limits=limits,
-                follow_redirects=True,
-                headers={"User-Agent": self.settings.collection.user_agent},
-            ) as client:
+            async with httpx.AsyncClient(**client_options) as client:
 
                 async def _tracked(company: CompanyConfig):
-                    outcome = await self._collect_source(
-                        company, client, storage, semaphore, refresh_details,
-                        progress=progress, stop_event=stop_event,
-                    )
+                    async with source_client(company, client, **client_options) as own:
+                        outcome = await self._collect_source(
+                            company, own, storage, semaphore, refresh_details,
+                            progress=progress, stop_event=stop_event,
+                        )
                     if progress is not None and outcome[0] is not None:
                         progress("done", company.key, outcome[0])
                     return outcome

@@ -140,6 +140,10 @@ ranked `SearchResult` JSON.
   to row count, and audit `us_eligible=0` location strings for real U.S. places (that is how the
   `)`/`;` state-boundary gap in `location.py` was found).
 
+  `CERTIFICATE_VERIFY_FAILED` on a site that opens in a browser usually means the server omits its
+  intermediate certificate (Harman): set `extra_ca_file` to that PEM (`base.source_client`), never
+  turn verification off.
+
   Other lessons: a static frontend Bearer token embedded in plain HTML (not from a login endpoint)
   is safe to reuse, same category as Ashby's public key (`bosch.py`). When one CSS class holds
   several different fields' values, match by an adjacent label's text, not `:nth-of-type`
@@ -176,7 +180,7 @@ ranked `SearchResult` JSON.
 
 - **`location.py`** — `evaluate_location` → `LocationDecision` (`us_eligible`, `confidence`,
   `evidence`). Precedence: structured country/state fields → "remote in the U.S." phrasing → U.S.
-  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list → bare
+  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list (a whole "City, Region, CC" entry such as "Toronto, ON, CA" or "Barcelona, CT, ES" never counts as a state) → bare
   "remote" with no U.S. evidence rejected as low-confidence. This ordering prevents ambiguous
   multi-location/remote postings from being mis-included/excluded — read the comments before
   reordering.

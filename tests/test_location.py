@@ -138,3 +138,37 @@ def test_unambiguous_state_code_ends_at_a_closing_paren_or_semicolon(text):
 )
 def test_ambiguous_code_inside_parentheses_is_not_promoted_to_a_state(text):
     assert evaluate_location(text).us_eligible is False
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "Toronto, ON, CA",
+        "Barcelona, CT, ES",
+        "Cork, CO, IE",
+        "Amsterdam, NH, NL",
+        "Pune, MH, IN",
+        "Frankfurt, HE, DE",
+        "Munich, BY, DE",
+        "Toronto, ON, CA / Barcelona, CT, ES",
+    ],
+)
+def test_city_region_foreign_country_is_not_a_us_state(location):
+    assert not evaluate_location(location).us_eligible
+
+
+@pytest.mark.parametrize(
+    ("location", "state"),
+    [
+        ("San Diego, CA, US / Markham, ON, CA", "CA"),
+        ("Toronto, ON, CA / Austin, TX", "TX"),
+        ("San Francisco, CA", "CA"),
+        # Both trailing codes are states: a list of states, not "region, country".
+        ("Remote, NY, CA", "CA"),
+        ("Boston, MA, DE", "DE"),
+    ],
+)
+def test_us_locations_beside_foreign_triples_stay_eligible(location, state):
+    decision = evaluate_location(location)
+    assert decision.us_eligible
+    assert decision.state == state
