@@ -43,8 +43,14 @@
   .app-apply { font-size: 13px; font-weight: 600; padding: 6px 14px; border-radius: 8px; background: var(--accent); color: var(--paper); text-decoration: none; align-self: flex-end; }
   .app-apply:hover, .app-apply:focus-visible { filter: brightness(1.1); }
   .app-delete { font: inherit; font-size: 13px; padding: 6px 12px; border: 1px solid var(--line); border-radius: 8px; background: transparent; color: var(--danger); cursor: pointer; }
+  #app-filters { display: flex; flex-wrap: wrap; gap: 10px 16px; margin: 0 0 20px; }
+  #app-filters label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-soft); }
+  #app-filters select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
+  .app-row[hidden] { display: none; }
   .app-empty { color: var(--muted); padding: 24px 0; }
   .live-bar { position: fixed; bottom: 24px; right: 24px; z-index: 10; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+  .live-bar { pointer-events: none; }
+  .live-bar > * { pointer-events: auto; }
   .live-pill, .live-notice, .live-reload, .live-archive { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow); }
   .live-pill[data-state="live"] { color: var(--accent); }
   .live-pill[data-state="offline"] { background: var(--accent); color: var(--surface); }
@@ -56,6 +62,8 @@ __THEME_CSS__</style>
   <h1>Applications</h1>
   <p class="subhead">__SUBHEAD__</p>
   <div id="app-counts">__COUNTS__</div>
+  __FILTERS__
+  <p id="app-filter-empty" class="app-empty" hidden>No applications match these filters.</p>
   <p id="app-empty" class="app-empty"__EMPTY_HIDDEN__>No tracked applications yet &mdash; open the radar and press <b>Track</b> on a job.</p>
   <div id="app-rows">__ROWS__</div>
 </main>

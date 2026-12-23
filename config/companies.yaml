@@ -55,6 +55,13 @@ companies:
       # posting); .../en-US/Careers_GM/ renders correctly and shows the right job.
       workday_native: true
       list_url: https://generalmotors.wd5.myworkdayjobs.com/wday/cxs/generalmotors/Careers_GM/jobs
+      # Workday states a job's family only as a listing facet, so department comes from querying
+      # each `jobFamily` value once (WorkdayAdapter._apply_department_facet). Measured on the real
+      # prefilter before enabling: GM +18 jobs / 0 losses (its "Systems Engineering" family); Nvidia
+      # (+25/-16, a family literally named "Program Manager") and Caterpillar/Valeo (no genuine
+      # gain) are deliberately left off. The warning below fires if the facet stops filling it.
+      department_facet: jobFamily
+      expect_listing_fields: {department: 0.7}
       public_base_url: https://generalmotors.wd5.myworkdayjobs.com/en-US/Careers_GM/
   - key: ford
     company: Ford Motor Company
@@ -83,6 +90,17 @@ companies:
       # ExternalQualificationsStr (6.6KB) held the actual qualifications *and* each job's
       # visa-sponsorship statement, entirely missed until this was added.
       detail_description_path: [ExternalDescriptionStr, ExternalResponsibilitiesStr, ExternalQualificationsStr]
+      # "Apply Before" on the candidate page: only the per-job detail call carries it (the listing's
+      # PostingEndDate is always null). Midnight UTC, shown to candidates in their own timezone.
+      detail_deadline_path: ExternalPostedEndDate
+      # department: the listing has no function field (JobFunction/Category/JobFamily are null on
+      # every listing item), but the detail record's `Category` is a real functional area ("PD
+      # Operations and Quality", "Manufacturing", "Enterprise Technology", ...) -- ~83% filled.
+      # Mapped here because prefilter's positive gate and soft_exclude read title + department.
+      detail_department_path: Category
+      # Warn (never fail) if a run's fresh details stop carrying it -- Oracle changing/renaming the
+      # field would otherwise silently turn every department back to empty. See docs/SPEC.md.
+      expect_detail_fields: {department: 0.5}
       public_url_template: https://efds.fa.em5.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/{id}
       fields:
         id: Id
@@ -710,7 +728,9 @@ companies:
       list_url: https://bosch-i3-caas-api.e-spirit.cloud/bosch-i3-prod/bosch-de.jobs.content/_aggrs/get_jobs?avars=%7B%22country%22%3A%5B%22us%22%5D%2C%22sort%22%3A%7B%22releasedDate%22%3A-1%7D%2C%22page_language%22%3A%22en%22%7D
       detail_url: https://bosch-i3-caas-api.e-spirit.cloud/bosch-i3-prod/bosch-de.jobs.content
       detail_base_url: https://jobs.bosch.com/en/job/
-      api_key: 2b760fb7-49ef-4e83-b4ba-9c3a8d185e5e
+      # The key can rotate (2026-12: the old one began answering 401). The current one is in
+      # jobs.bosch.com/en's HTML under `window.EXTERNAL_CONFIG.jobsApi.apiKey`.
+      api_key: 19c815d0-6b97-4c7d-a966-e8cadb1f50ed
       pagesize: 100
       fields:
         id: refNumber
@@ -809,14 +829,28 @@ companies:
       public_base_url: https://stoneridge.wd5.myworkdayjobs.com/en-US/Careers/
   - key: autodesk
     company: Autodesk
-    adapter: workday
-    platform: workday
+    adapter: eightfold
+    platform: eightfold
     config:
-      # autodesk.wd1.myworkdayjobs.com/Ext is already Workday's native candidate-facing
-      # host. Confirmed via plain POST, no cookies (423 total jobs).
-      workday_native: true
-      list_url: https://autodesk.wd1.myworkdayjobs.com/wday/cxs/autodesk/Ext/jobs
-      public_base_url: https://autodesk.wd1.myworkdayjobs.com/en-US/Ext/
+      # 2026-12: Autodesk moved from Workday (autodesk.wd1, now down to 3 leftover postings) to
+      # Eightfold's public pcsx API on jobs.autodesk.com, same shape as deere; robots.txt allows
+      # /careers and /api/pcsx. location=united states + filter_include_remote=1 cuts 535 jobs to
+      # 163; none of the excluded ones named a U.S. location. Dates use creationTs, NOT postedTs
+      # (unlike deere): postedTs is re-stamped (162/163 said December, including jobs open since
+      # September) while creationTs matched the old Workday dates. creationTs can precede the
+      # public posting, so a long-drafted requisition may look older than it is.
+      list_url: https://jobs.autodesk.com/api/pcsx/search
+      detail_url: https://jobs.autodesk.com/api/pcsx/position_details
+      public_base_url: https://jobs.autodesk.com
+      posted_field: creationTs
+      params:
+        domain: autodesk.com
+        location: united states
+        filter_include_remote: 1
+        filter_include_relocation: 0
+      detail_params:
+        domain: autodesk.com
+        hl: en
   - key: daimler_trucks
     company: Daimler Truck North America
     adapter: workday
@@ -1847,6 +1881,13 @@ companies:
       total_path: items.0.TotalJobsCount
       detail_base_url: https://fa-espx-saasfaprod1.fa.ocs.oraclecloud.com/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails/
       detail_description_path: [ExternalDescriptionStr, ExternalResponsibilitiesStr, ExternalQualificationsStr]
+      # "Apply Before" on the page = ExternalPostedEndDate (detail call only; verified on job 2438627: 2026-11-30T17:00:00Z = 11/30 12:00 PM ET)
+      detail_deadline_path: ExternalPostedEndDate
+      # "Pay Range" ("105,600.00 - 158,400.00 USD ANNUAL") is a tenant custom field, `requisitionFlexFields`,
+      # returned only by the candidate page's own call (`finder=ById`); the path-style detail above has it
+      # empty. Verified on job 2438627. Stored as extras `pay_text` (see extras.salary_source_text).
+      detail_by_id_url: https://fa-espx-saasfaprod1.fa.ocs.oraclecloud.com/hcmRestApi/resources/latest/recruitingCEJobRequisitionDetails?expand=all&onlyData=true&finder=ById;Id=%22{id}%22,siteNumber=CX_1
+      pay_flex_prompt: Pay Range
       public_url_template: https://fa-espx-saasfaprod1.fa.ocs.oraclecloud.com/hcmUI/CandidateExperience/en/sites/CX_1/job/{id}
       fields:
         id: Id
@@ -2140,6 +2181,11 @@ companies:
       # value class, so the description selector is scoped to avoid it); the JSON-LD has no
       # description. Job ids fall back to a title+location+url hash (the numeric id is only in
       # the URL, not a card attribute).
+      # 2026-12: the server stopped sending its intermediate certificate (browsers fetch it
+      # themselves, Python doesn't), so every request failed CERTIFICATE_VERIFY_FAILED. This adds
+      # that public intermediate for this source only; verification stays on. Remove once the
+      # server sends a full chain again.
+      extra_ca_file: config/certs/sectigo_ov_r36.pem
       list_url: https://jobsearch.harman.com/en_US/careers/SearchJobs/?listFilterMode=1&jobRecordsPerPage=20
       card_selector: article.article--result
       link_selector: .article__header__text__title a
@@ -2272,3 +2318,301 @@ companies:
       page_size: 25
       description_selector: .jobdescription
       posted_at_selector: td.colDate span.jobDate
+  - key: kla
+    company: KLA Corporation
+    adapter: workday
+    platform: workday
+    config:
+      # kla.wd1.myworkdayjobs.com/Search is Workday's own candidate-facing site, so no hidden
+      # backend to look for — the CXS API (/wday/cxs/kla/Search/jobs) is public and
+      # unauthenticated (plain httpx POST, no cookies; ~1,120 global jobs, ~450 in the U.S.).
+      # Same workday_native shape as Toyota/GM; public_base_url is the browsable host, never the
+      # CXS host. Listing postedOn is relative text ("Posted 3 Days Ago"); the detail response
+      # carries the real startDate. Many postings show "N Locations" in the listing, so
+      # location is resolved from the detail payload. Note that the slug in a job URL can be
+      # stale (sample _2636359 has slug "Product-Development-Engineer" but title "Systems
+      # Engineer"); Workday resolves by the trailing requisition id.
+      workday_native: true
+      list_url: https://kla.wd1.myworkdayjobs.com/wday/cxs/kla/Search/jobs
+      public_base_url: https://kla.wd1.myworkdayjobs.com/en-US/Search/
+  - key: vector
+    company: Vector Informatik
+    adapter: discovered_api
+    platform: azure_search
+    config:
+      # join.vector.com is SuccessFactors Job2Web, but both its search page and its detail page are
+      # client-rendered (a `csb-loader` web component) — the SF listing API
+      # (/services/recruiting/v1/jobs, which robots.txt disallows) gives only title/location/date
+      # and the detail page carries no description in plain HTML. Rendering a job page once with
+      # Playwright and reading its XHRs showed the components actually read an Azure Search index
+      # through POST production.api.recruiting-solutions.org/search, which returns the whole
+      # posting in one call: full `description` HTML (Intro/Tasks/Profile/Techstack),
+      # `datePosted`, structured `addresses`/`country`, `workingModel`. It is authorised by a
+      # static public key (`x-api-key: pk_vector-prod_...`) plus `customerid: vector-prod`
+      # headers that the site's own frontend sends to every visitor, not a login or session —
+      # the same category as Ashby's public key / Bosch's static bearer token. Confirmed with
+      # plain httpx (no cookies). The maintainer explicitly approved using the key; if Vector
+      # rotates it the listing fails loudly (HTTP 4xx) and the new value is visible in any
+      # job page's network calls.
+      # The filter selects U.S. addresses in the en_GB document of each posting (every posting
+      # exists once per locale: 368 docs total, 8 U.S.), excluding "Unsolicited Application"
+      # placeholders. Verified: filter on jobId eq '632-en_GB' returns the sample; skip
+      # paging is real, and `top: 1000` (Azure's max) returns all in one call. datePosted
+      # matches the SF listing's start date for the same jobs (632: 2026-09-17).
+      # job_id is the index `jobId` ("632-en_GB"); the human url is templated because any slug
+      # resolves by id on the site (`link` is a job-invite apply URL, not a posting page).
+      # CAVEAT: location is city + country only (Detroit, Providence); no state is given.
+      list_url: https://production.api.recruiting-solutions.org/search
+      method: POST
+      headers:
+        x-api-key: pk_vector-prod_HkAuFFMIfLGnMVIeIQOLDFxdqrSqoVTAGYvKWdgRjzpxWIDgoZsYwwqCXAAYfZSHhvwwOTKIkwySseqFIlNzyiMmFlCMJvwS
+        customerid: vector-prod
+        internal: "false"
+        privatejobboard: "false"
+        Referer: https://join.vector.com/
+      payload:
+        count: true
+        facets: []
+        filter: "addresses/any(address: address/countryCode eq 'USA') and language eq 'en_GB' and custUnsolicitedApplication ne true"
+        search: "*"
+        skip: 0
+        top: 1000
+      items_path: value
+      public_url_template: https://join.vector.com/UnitedStates/job/Job/{id}
+      fields:
+        id: jobId
+        title: title
+        url: link
+        location: addresses.0.city
+        city: addresses.0.city
+        country: country
+        department: jobFunctions.0.label
+        posted_at: datePosted
+        work_arrangement: workingModel
+      listing_description_path: description
+  - key: benteler
+    company: BENTELER
+    adapter: zf
+    platform: successfactors_rmk
+    config:
+      # career.benteler.jobs is the classic server-rendered SuccessFactors RMK ("Job2Web")
+      # tr.data-row table, same template as ZF/ORNL/PACCAR, confirmed via plain curl with no
+      # cookies. The given /go/Professionals/3198801/ URL is only one category page (57 jobs);
+      # the whole catalog (127 jobs, global) is at /search/. optionsFacetsDD_country=US is a
+      # real filter (two different values give two different result sets: US 48, DE 61), so it
+      # is applied here; location.py still decides eligibility. 25/page, startrow pagination
+      # (confirmed: pages return distinct jobs). The listing has no date column; the detail
+      # page's <meta itemprop="datePosted"> (Java Date.toString() format) is what the `zf`
+      # adapter's fetch_detail override reads, and the description sits in `.jobdescription`,
+      # so zf is reused as-is. Sample job 1400525233 (Electrical Engineer, Shreveport, LA)
+      # is present. CAVEAT: the listing is not confirmed newest-first, so no early-stop.
+      list_url: https://career.benteler.jobs/search/?q=&locale=en_US&optionsFacetsDD_country=US
+      card_selector: tr.data-row
+      link_selector: a.jobTitle-link
+      title_selector: a.jobTitle-link
+      location_selector: td.colLocation span.jobLocation
+      page_parameter: startrow
+      page_size: 25
+      description_selector: .jobdescription
+  - key: stryker
+    company: Stryker
+    adapter: workday
+    platform: workday
+    config:
+      # careers.stryker.com/jobs is a branded front end; the sample job's own Apply link
+      # (stryker.wd1.myworkdayjobs.com/StrykerCareers/job/.../Robotics-Systems-Engineer_R576762)
+      # reveals the real backend: a public, unauthenticated Workday CXS API (no bot
+      # protection), ~1,450 jobs globally. Location_Country=United States of America
+      # (bc33aa31...) is a real filter, confirmed: it returns a different, U.S.-only set than
+      # India's id (c4f78be1...). location.py still decides eligibility. public_base_url is
+      # the native candidate-facing host, not the CXS JSON host (same reasoning as GM).
+      workday_native: true
+      list_url: https://stryker.wd1.myworkdayjobs.com/wday/cxs/stryker/StrykerCareers/jobs
+      public_base_url: https://stryker.wd1.myworkdayjobs.com/en-US/StrykerCareers/
+      applied_facets:
+        Location_Country:
+          - bc33aa3152ec42d4995f4791a106ed09
+  - key: nikon_slm
+    company: Nikon SLM Solutions
+    adapter: html_paginated
+    platform: rexx
+    config:
+      # careers-us.nikon-slm-solutions.com is a rexx systems career site: plain server-rendered
+      # HTML, no bot protection (confirmed with curl, no cookies). /job-offers.html lists every
+      # opening on one page (16 jobs, no pagination); each is an <article.joboffer_container>
+      # with the title link and a span.job_standort location ("Long Beach CA 90808"). The job id
+      # is the -jNNNN suffix in the URL, so job_id falls back to normalizer.fallback_job_id.
+      # Detail pages carry schema.org JobPosting JSON-LD (datePosted, employmentType, baseSalary,
+      # description), which html_paginated.fetch_detail reads automatically, so no posted_at
+      # selector is needed. Sample job j1725 (System Engineer, Long Beach CA, posted 2026-09-21)
+      # confirmed. Caveat: US site only; the global Nikon SLM site is a separate board.
+      list_url: https://careers-us.nikon-slm-solutions.com/job-offers.html
+      card_selector: article.joboffer_container
+      link_selector: a
+      title_selector: a
+      location_selector: span.job_standort
+      # Rows read "Long Beach CA 90808" (no comma before the state), which location.py
+      # rejected (8 of 16 real U.S. jobs); this opt-in rewrites it to "Long Beach, CA, USA".
+      location_us_state_zip: true
+      description_selector: ".job_description, body"
+  # ===== Quantum computing watchlist (onboarded 2026-12-01) =====
+  - key: rigetti
+    company: Rigetti Computing
+    adapter: lever
+    platform: lever
+    config:
+      # rigetti.com/careers links its openings to jobs.lever.co/rigetti/<uuid>, so this is Lever's
+      # public postings API, same family as tri/zoox — plain httpx, no cookies. Confirmed live
+      # 2026-12-01: GET api.lever.co/v0/postings/rigetti?mode=json returns 10 postings (a small
+      # board) and both sample jobs (2ba95ee4-..., fa3531f7-...) are present with matching
+      # title/hostedUrl. Lever splits a posting across description/lists/additional (see the tri
+      # entry), so all three are read. `createdAt` (epoch ms) is on every posting; `country` ("US")
+      # and `workplaceType` (onsite/hybrid/remote) are on every posting. 8 of 10 carry a structured
+      # `salaryRange`, which LeverAdapter turns into pay text. Locations are Berkeley/Fremont, CA
+      # (often "Berkeley, CA or Fremont, CA") plus one "Future Open Position" (United States) that is
+      # an evergreen talent-pool entry, not a real opening.
+      list_url: https://api.lever.co/v0/postings/rigetti?mode=json
+      listing_description_path: [description, lists, additional]
+      fields:
+        id: id
+        title: text
+        url: hostedUrl
+        location: categories.location
+        department: categories.department
+        employment_type: categories.commitment
+        work_arrangement: workplaceType
+        posted_at: createdAt
+  - key: ionq
+    company: IonQ
+    adapter: greenhouse
+    platform: greenhouse
+    config:
+      # ionq.com/careers#open-positions is a skin over Greenhouse (its job links are
+      # ionq.com/job?gh_jid=<id>), board token `ionq`. boards-api.greenhouse.io/v1/boards/ionq/jobs
+      # is the same public, unauthenticated feed as anthropic/waymo. Confirmed live 2026-12-01:
+      # ONE request with content=true returns 99 jobs, each with full content, a department and
+      # first_published; the sample job (6231249004, Staff Technical Program Manager, Louisville CO)
+      # is present, and absolute_url is the real candidate-facing ionq.com page. Roughly half are
+      # outside the U.S. (Oxford UK alone is 22, plus Geneva, Seoul, Toronto, Göteborg, India);
+      # location.py filters them. Multi-site rows are "A; B; C" strings and pass through as-is.
+      list_url: https://boards-api.greenhouse.io/v1/boards/ionq/jobs?content=true
+      items_path: jobs
+      listing_description_path: content
+      fields:
+        id: id
+        title: title
+        url: absolute_url
+        location: location.name
+        department: departments.0.name
+        posted_at: first_published
+  - key: dwave
+    company: D-Wave Quantum
+    adapter: rippling
+    platform: rippling
+    config:
+      # ats.rippling.com/d-wave-quantum/jobs is a Next.js front end over Rippling ATS. Its page
+      # embeds the first 20 jobs in __NEXT_DATA__, but the real public backend is two plain JSON
+      # endpoints with no auth/cookies (confirmed live 2026-12-01): the flat legacy list below
+      # (all jobs in one request: 47 rows = 37 unique jobs, because a job is repeated once per work
+      # location) and a per-job record at .../jobs/<uuid>. The newer paged v2 API
+      # (ats.rippling.com/api/v2/board/<slug>/jobs?page=N) was rejected: 3 pages returned
+      # duplicate rows across and within pages (40 rows, 32 unique of 47), so paging it silently
+      # drops jobs. The list has NO dates and no description; the per-job record has `createdOn`
+      # (posting date), `description.role` + `description.company`, `workLocations`,
+      # `department.name`, `employmentType` and structured `payRangeDetails` — so every job's
+      # detail is fetched (see adapters/rippling.py). The sample job (49c876b7-..., "Staff
+      # Product Manager, QPU [665]", New Haven CT, $140,000-$170,000) was read through both calls.
+      # Titles end in a requisition number ("[665]"), kept as posted. About half the jobs are U.S.
+      # (New Haven CT, Boca Raton FL, remote U.S.); the rest are Burnaby Canada, UK, Ireland, Italy
+      # and Japan.
+      list_url: https://api.rippling.com/platform/api/ats/v1/board/d-wave-quantum/jobs
+      detail_url_template: https://api.rippling.com/platform/api/ats/v1/board/d-wave-quantum/jobs/{id}
+      detail_description_path: [description.role, description.company]
+      fields:
+        id: uuid
+        title: name
+        url: url
+        location: workLocation.label
+        department: department.label
+  - key: international
+    company: International Motors
+    adapter: icims_attract
+    platform: icims_attract
+    config:
+      # International Motors (formerly Navistar, TRATON group). careers.international.com is
+      # the same iCIMS "Attract"/Jibe widget as Rivian (above): plain anonymous GET
+      # /api/jobs, full HTML description inline, no detail fetch. The apply link's host
+      # (apply-salary-internationalmotors.icims.com) is only the ATS login step. 172 jobs at
+      # onboarding (all US, unique ids across 2 pages of 100). Pay is stated only in the
+      # custom tags6/tags7 ("USD $84,800.00/Yr."), hence pay_paths; some hourly jobs give a
+      # single figure, which is left without a salary. data.department is always empty, so
+      # categories.0.name fills department. Sample job 60792 ("Senior Test Engineer - ADAS
+      # Vehicle Validation", New Carlisle, Indiana) confirmed present.
+      paginate: true
+      list_url: https://careers.international.com/api/jobs
+      params:
+        sortBy: posted_date
+        descending: true
+        internal: false
+      limit: 100
+      items_path: jobs
+      total_path: totalCount
+      detail_base_url: https://careers.international.com/jobs/
+      listing_description_path: data.description
+      pay_paths:
+        - data.tags6.0
+        - data.tags7.0
+      fields:
+        id: data.slug
+        title: data.title
+        url: data.slug
+        location: data.location_name
+        city: data.city
+        state: data.state
+        country: data.country_code
+        department: data.categories.0.name
+        employment_type: data.employment_type
+        posted_at: data.posted_date
+  - key: mobileye
+    company: Mobileye
+    adapter: lever
+    platform: lever
+    config:
+      # jobs.eu.lever.co/mobileye: Lever's EU instance, so the public postings API is
+      # api.eu.lever.co (the US host api.lever.co returns 404 for this tenant). Plain httpx,
+      # no cookies. 166 postings at onboarding, mostly Israel, only 2 with country US (both
+      # Detroit), including sample job 7de4df6f-46b4-4804-8ab3-08811de2e99b ("Integration
+      # Engineer"). Same description/lists/additional split, `createdAt` date and structured
+      # `country` as the zoox entry above; no posting carries salaryRange for the US jobs.
+      list_url: https://api.eu.lever.co/v0/postings/mobileye?mode=json
+      listing_description_path: [description, lists, additional]
+      fields:
+        id: id
+        title: text
+        url: hostedUrl
+        location: categories.location
+        department: categories.department
+        employment_type: categories.commitment
+        work_arrangement: workplaceType
+        posted_at: createdAt
+  - key: hitachi
+    company: Hitachi
+    adapter: workday
+    platform: workday
+    config:
+      # careers.hitachi.com (Paradox-branded) is only a front end. The sample job's real apply
+      # link (hitachi.wd1.myworkdayjobs.com, site `hitachi`, Industrial VLM & Knowledge AI Intern
+      # R0156118) shows the real backend: a public, unauthenticated Workday CXS API, same shape
+      # as GM/Toyota/Caterpillar. Plain httpx, no cookies.
+      # The unfiltered catalog is ~4,270 jobs worldwide but the tenant's search hard-caps at
+      # 2,000 (same trap as Nvidia), so `applied_facets` pins the `locationCountry` facet to
+      # "United States of America" (743 jobs at onboarding). Verified as a real filter: the
+      # unfiltered, robot-keyword and U.S.-facet queries give 2000/431/743 different results.
+      # A job located in several countries carries one facet entry per location, so it still
+      # matches; the listing shows "2 Locations", and the detail's location resolves it.
+      # public_base_url is the candidate-facing host (CXS returns raw JSON when opened).
+      workday_native: true
+      list_url: https://hitachi.wd1.myworkdayjobs.com/wday/cxs/hitachi/hitachi/jobs
+      public_base_url: https://hitachi.wd1.myworkdayjobs.com/en-US/hitachi/
+      applied_facets:
+        locationCountry: [bc33aa3152ec42d4995f4791a106ed09]

@@ -1,6 +1,6 @@
 ---
 name: job-reviewer
-version: 1.3.1
+version: 1.4.1
 description: Score job-hunter's archived candidates against the user's resume, on either a local LLM (LM Studio, default — never spends cloud/agent tokens) or this calling agent itself ("Claude engine," opt-in, spends the user's own Claude usage) — resumes automatically from wherever a prior run left off regardless of which engine scored what.
 compatibility: Requires uv and Python 3.11+. LM Studio required only for the local-model engine; the Claude engine needs no local model at all.
 metadata:

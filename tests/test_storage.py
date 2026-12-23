@@ -1,3 +1,4 @@
+import json
 import sqlite3
 from datetime import UTC, date, datetime, timedelta
 
@@ -304,7 +305,6 @@ def test_delete_closed_jobs_cascades_to_assessments_and_feedback(tmp_path):
         storage.connection.execute("UPDATE jobs SET status='closed' WHERE job_id='stale'")
         storage.connection.commit()
         storage.upsert_assessment(make_assessment(job_id="stale"))
-        storage.upsert_job_feedback(make_feedback(source_key="acme", job_id="stale", title="Engineer"))
 
         # A second, unrelated closed-but-recent job must survive untouched.
         storage.upsert_job(make_job(job_id="recent"))
@@ -316,7 +316,7 @@ def test_delete_closed_jobs_cascades_to_assessments_and_feedback(tmp_path):
 
         assert [row["job_id"] for row in deleted["jobs"]] == ["stale"]
         assert [row["job_id"] for row in deleted["assessments"]] == ["stale"]
-        assert [row["job_id"] for row in deleted["job_feedback"]] == ["stale"]
+        assert deleted["job_feedback"] == []
 
         assert storage.get_job("acme", "stale") is None
         assert ("acme", "stale") not in storage.all_assessments()
@@ -711,6 +711,28 @@ def test_feedback_tombstone_reader(tmp_path):
         assert storage.get_feedback_tombstone("apple", "99") == _t(3).isoformat()
 
 
+def test_cleanup_keeps_closed_jobs_you_applied_to_or_labelled(tmp_path):
+    """The posting text of a job with an application row or a feedback label is the evidence
+    later calibration learns from, so a stale closed job like that is not eligible at all."""
+    now = datetime.now(UTC)
+    old = now - timedelta(days=30)
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        for job_id in ("applied", "labelled", "plain"):
+            storage.upsert_job(make_job(job_id=job_id, last_seen_at=old))
+        storage.connection.execute("UPDATE jobs SET status='closed'")
+        storage.connection.commit()
+        _apply(storage, 0, {"status": ApplicationStatus.APPLIED}, key=("acme", "applied"))
+        storage.upsert_job_feedback(make_feedback(source_key="acme", job_id="labelled", title="Engineer"))
+
+        cutoff = now - timedelta(days=10)
+        assert [j["job_id"] for j in storage.find_stale_closed_jobs(cutoff)] == ["plain"]
+        storage.delete_closed_jobs(cutoff)
+        assert storage.get_job("acme", "applied") is not None
+        assert storage.get_job("acme", "labelled") is not None
+        assert storage.get_job("acme", "plain") is None
+        assert storage.feedback_map()  # the label survived with its job
+
+
 def test_cleanup_never_touches_applications_or_their_tombstones(tmp_path):
     now = datetime.now(UTC)
     with Storage(tmp_path / "jobs.sqlite3") as storage:
@@ -719,8 +741,11 @@ def test_cleanup_never_touches_applications_or_their_tombstones(tmp_path):
         storage.connection.commit()
         _apply(storage, 0, {"status": ApplicationStatus.APPLIED}, key=("acme", "stale"))
         _apply(storage, 1, {"status": None}, key=("acme", "other"), snapshot=None)
+        storage.upsert_job(make_job(job_id="plain", last_seen_at=now - timedelta(days=30)))
+        storage.connection.execute("UPDATE jobs SET status='closed' WHERE job_id='plain'")
+        storage.connection.commit()
         deleted = storage.delete_closed_jobs(now - timedelta(days=7))
-        assert [j["job_id"] for j in deleted["jobs"]] == ["stale"]
+        assert [j["job_id"] for j in deleted["jobs"]] == ["plain"]  # the applied job is kept
         assert set(deleted) == {"jobs", "assessments", "job_feedback"}  # return shape unchanged
         assert storage.get_application("acme", "stale")["status"] == "applied"
         assert storage.get_application_tombstone("acme", "other") is not None
@@ -781,3 +806,95 @@ def test_a_partial_warning_run_does_not_replace_the_baseline(tmp_path):
         assert storage.previous_job_count("apple") == 1320
         _record(storage, 1400)
         assert storage.previous_job_count("apple") == 1400
+
+
+def test_application_deadline_roundtrips_and_does_not_change_content_hash(tmp_path):
+    deadline = datetime(2027, 1, 31, tzinfo=UTC)
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        storage.upsert_job(make_job(application_deadline=deadline))
+        assert storage.get_job("acme", "42")["application_deadline"] == deadline.isoformat()
+        again = storage.upsert_job(make_job(application_deadline=datetime(2027, 2, 1, tzinfo=UTC)))
+        assert not again.is_changed  # a moved deadline is not a changed posting (no re-review)
+
+
+def test_application_deadline_column_is_added_to_an_older_database(tmp_path):
+    path = tmp_path / "jobs.sqlite3"
+    with Storage(path) as storage:
+        storage.connection.execute("ALTER TABLE jobs DROP COLUMN application_deadline")
+        storage.connection.execute("PRAGMA user_version = 5")
+        storage.connection.commit()
+    with Storage(path) as storage:
+        columns = {row[1] for row in storage.connection.execute("PRAGMA table_info(jobs)")}
+    assert "application_deadline" in columns
+
+
+def test_extras_roundtrip_as_json_and_stay_out_of_archive_dumps(tmp_path):
+    extras = {"listing": {"JobFamily": "Engineering"}, "detail": {"Category": "PD Operations and Quality"}}
+    job = make_job(extras=extras)
+    assert "extras" not in job.model_dump(mode="json")
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        storage.upsert_job(job)
+        assert json.loads(storage.get_job("acme", "42")["extras"]) == extras
+        storage.upsert_job(make_job(extras=None))
+        assert storage.get_job("acme", "42")["extras"] is None
+
+
+def test_readonly_active_pool_reads_a_database_that_predates_new_columns(tmp_path):
+    """Read-only diagnostics never migrate, so a database without the newest columns
+    (application_deadline, extras) must still load; those fields read as not recorded."""
+    from job_hunter.active_pool import raw_active_jobs
+
+    path = tmp_path / "jobs.sqlite3"
+    with Storage(path) as storage:
+        storage.upsert_job(make_job())
+        storage.connection.execute("ALTER TABLE jobs DROP COLUMN application_deadline")
+        storage.connection.execute("ALTER TABLE jobs DROP COLUMN extras")
+        storage.connection.commit()
+    [job] = raw_active_jobs(path, readonly=True)
+    assert job.application_deadline is None and job.job_id == "42"
+
+
+def test_salary_tiers_roundtrip_and_reevaluate_salary_backfills_min_max_and_tiers(tmp_path):
+    text = "Pay: 184,000 USD - 287,500 USD for Level 4, and 224,000 USD - 356,500 USD for Level 5."
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        # stored the old way: only the first range, no tiers
+        storage.upsert_job(make_job(description=text, salary_min=184000, salary_max=287500,
+                                    salary_evidence="184,000 USD - 287,500 USD"))
+        assert storage.reevaluate_salary() == 1
+        row = storage.get_job("acme", "42")
+        assert (row["salary_min"], row["salary_max"], row["salary_evidence"]) == (184000.0, 356500.0, "$184,000 - $356,500")
+        assert [t["label"] for t in json.loads(row["salary_tiers"])] == ["Level 4", "Level 5"]
+        assert storage.reevaluate_salary() == 0  # idempotent
+
+
+def test_assessment_facets_round_trip_and_default_for_legacy_rows(tmp_path):
+    with Storage(tmp_path / "jobs.sqlite3") as storage:
+        storage.upsert_assessment(
+            make_assessment(job_id="new", domain_fit="adjacent", seniority_fit="above", blockers=["clearance"])
+        )
+        storage.upsert_assessment(make_assessment(job_id="legacy"))  # an assessment made before facets
+        new = storage.all_assessments()[("acme", "new")]
+        assert (new.domain_fit, new.seniority_fit, new.blockers) == ("adjacent", "above", ["clearance"])
+        legacy = storage.all_assessments()[("acme", "legacy")]
+        assert (legacy.domain_fit, legacy.seniority_fit, legacy.blockers) == (None, None, [])
+        exported = {r["job_id"]: r for r in storage.export_assessments()}
+        assert exported["new"]["blockers"] == ["clearance"] and exported["legacy"]["domain_fit"] is None
+
+
+def test_v9_migration_adds_assessment_facet_columns_to_an_older_database(tmp_path):
+    import sqlite3
+
+    path = tmp_path / "old.sqlite3"
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        "CREATE TABLE assessments (source_key TEXT NOT NULL, job_id TEXT NOT NULL, company TEXT NOT NULL,"
+        " title TEXT NOT NULL, url TEXT NOT NULL, content_hash TEXT, score INTEGER NOT NULL,"
+        " recommended INTEGER NOT NULL, matches TEXT NOT NULL, gaps TEXT NOT NULL, resume_path TEXT,"
+        " assessed_at TEXT NOT NULL, PRIMARY KEY(source_key, job_id));"
+        "INSERT INTO assessments VALUES ('acme','1','Acme','T','u','h',80,1,'[]','[]',NULL,'2026-01-01T00:00:00+00:00');"
+    )
+    conn.commit()
+    conn.close()
+    with Storage(path) as storage:
+        old = storage.all_assessments()[("acme", "1")]
+        assert old.score == 80 and old.domain_fit is None and old.blockers == []

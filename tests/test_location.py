@@ -113,3 +113,62 @@ def test_bare_ambiguous_code_without_structured_country_stays_a_state():
     this case requires the adapter to supply a structured country, not a text heuristic."""
     decision = evaluate_location("Maharashtra, IN")
     assert decision.us_eligible
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hybrid (Boca Raton, FL)",  # Rippling wraps the place in parentheses
+        "Boca Raton, FL; FL",  # ... and repeats a bare state after a ";"
+        "Atlanta, GA; Dallas, TX; Phoenix, AZ.",  # last-but-one entries end at ";"
+    ],
+)
+def test_unambiguous_state_code_ends_at_a_closing_paren_or_semicolon(text):
+    decision = evaluate_location(text)
+    assert decision.us_eligible is True
+    assert decision.evidence.startswith("recognized U.S. state")
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Hybrid (Burnaby, British Columbia, CA)",  # CA is Canada here; ")" must not make it a state
+        "Hybrid (Burnaby, British Columbia, CA); Burnaby, Canada",
+    ],
+)
+def test_ambiguous_code_inside_parentheses_is_not_promoted_to_a_state(text):
+    assert evaluate_location(text).us_eligible is False
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "Toronto, ON, CA",
+        "Barcelona, CT, ES",
+        "Cork, CO, IE",
+        "Amsterdam, NH, NL",
+        "Pune, MH, IN",
+        "Frankfurt, HE, DE",
+        "Munich, BY, DE",
+        "Toronto, ON, CA / Barcelona, CT, ES",
+    ],
+)
+def test_city_region_foreign_country_is_not_a_us_state(location):
+    assert not evaluate_location(location).us_eligible
+
+
+@pytest.mark.parametrize(
+    ("location", "state"),
+    [
+        ("San Diego, CA, US / Markham, ON, CA", "CA"),
+        ("Toronto, ON, CA / Austin, TX", "TX"),
+        ("San Francisco, CA", "CA"),
+        # Both trailing codes are states: a list of states, not "region, country".
+        ("Remote, NY, CA", "CA"),
+        ("Boston, MA, DE", "DE"),
+    ],
+)
+def test_us_locations_beside_foreign_triples_stay_eligible(location, state):
+    decision = evaluate_location(location)
+    assert decision.us_eligible
+    assert decision.state == state

@@ -2,7 +2,7 @@ import json
 import os
 import re
 import sys
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -1647,3 +1647,193 @@ def test_fallback_job_row_carries_a_per_company_stale_source_tag(tmp_path):
     expected_date = last_success.astimezone().strftime("%b %-d, %Y")
     assert ">Source stale</span>" in html
     assert f"Source failed to scrape today; last collected {expected_date}" in html
+
+
+def _dream_inputs(tmp_path):
+    search_path = tmp_path / "search.json"
+    search_path.write_text(json.dumps(_search_json([
+        _candidate("x", "1", title="Vehicle Calibration & Test Supervisor", company="Ford"),
+        _candidate("x", "2", title="Controls Engineer", company="Acme"),
+        _candidate("x", "3", title="Staff Perception Engineer", company="Acme"),  # never reviewed
+    ])))
+    assessments_path = tmp_path / "assessments.json"
+    assessments_path.write_text(json.dumps([
+        _assessment("x", "1", 80, title="Vehicle Calibration & Test Supervisor", company="Ford"),
+        _assessment("x", "2", 80, title="Controls Engineer"),
+    ]))
+    return dict(
+        search_path=search_path, assessments_path=assessments_path, title="t", keyword_label=None,
+        new_days=10, now=datetime(2026, 8, 31, tzinfo=UTC),
+    )
+
+
+def test_dream_tag_and_filter_only_when_configured(tmp_path):
+    from job_hunter.config import DreamConfig
+
+    cfg = DreamConfig(title_terms=["supervisor", "staff"], weak_title_terms=["engineer"])
+    html, _ = render(dream=cfg, **_dream_inputs(tmp_path))
+    assert html.count('tag tag-dream"') == 2  # scored supervisor row + never-reviewed staff row
+    assert 'title="title: supervisor"' in html and 'title="title: staff"' in html
+    assert html.count('data-dream="1"') == 2 and html.count('data-dream="0"') == 1
+    assert html.count("tag tag-dream-ish") == 1 and html.count('data-dream-ish="1"') == 1  # Controls Engineer
+    assert 'data-filter-value="dream-ish"' in html and "row.dataset.dreamIsh" in html
+    assert 'data-filter-value="dream"' in html and "row.dataset.dream" in html
+    assert "Controls Engineer" in html  # tag only, never a filter on what is listed
+
+
+def test_dream_chips_render_in_live_mode(tmp_path):
+    """The live page filters through radar_live_core.js, so the static-JS injection is skipped
+    there (it used to raise) while the chips and row flags still render."""
+    from job_hunter.config import DreamConfig
+
+    cfg = DreamConfig(title_terms=["supervisor"])
+    html, _ = render(dream=cfg, live=True, live_state=_live_state(), **_dream_inputs(tmp_path))
+    assert 'data-filter-value="dream"' in html and 'data-dream="1"' in html
+    assert "row.dataset.dream" not in html  # static-only snippet
+    core = (Path(__file__).parent.parent / "scripts/templates/radar_live_core.js").read_text()
+    assert "t === 'dream' && facts.dream" in core and "t === 'closing-soon' && facts.closingSoon" in core
+
+
+def test_dream_off_leaves_no_trace(tmp_path):
+    from job_hunter.config import DreamConfig
+
+    inputs = _dream_inputs(tmp_path)
+    plain, _ = render(**inputs)
+    empty, _ = render(dream=DreamConfig(), **inputs)
+    assert plain == empty
+    assert "dream" not in plain.lower()
+
+
+def _deadline_inputs(tmp_path, deadlines):
+    """One scored row per (job_id, application_deadline); `now` is 2027-01-20 00:00 UTC."""
+    search_path = tmp_path / "search.json"
+    cands = []
+    for jid, dl in deadlines.items():
+        c = _candidate("x", jid, title=f"Role {jid}")
+        c["application_deadline"] = dl
+        cands.append(c)
+    search_path.write_text(json.dumps(_search_json(cands)))
+    assessments_path = tmp_path / "assessments.json"
+    assessments_path.write_text(json.dumps([_assessment("x", j, 80, title=f"Role {j}") for j in deadlines]))
+    return dict(
+        search_path=search_path, assessments_path=assessments_path, title="t", keyword_label=None,
+        new_days=10, now=datetime(2027, 1, 20, tzinfo=UTC),
+    )
+
+
+def test_deadline_tag_shows_date_closing_soon_and_filter_chips(tmp_path):
+    html, _ = render(**_deadline_inputs(tmp_path, {
+        "1": "2027-01-31T00:00:00+00:00",   # 11 days out -> closing soon (default 14)
+        "2": "2027-03-15T00:00:00+00:00",   # far out
+        "3": "2027-01-10T00:00:00+00:00",   # already passed
+        "4": None,                          # no deadline
+    }))
+    assert "Apply by Jan 31" in html and "11d left" in html and "tag-deadline-soon" in html
+    assert "Apply by Mar 15" in html and "Apply before 03/15/2027 12:00 AM" in html
+    assert "tag-deadline-passed" in html and "Deadline Jan 10" in html
+    assert html.count('data-deadline="1"') == 2          # future deadlines only
+    assert html.count('data-closing-soon="1"') == 1
+    assert 'data-filter-value="deadline"' in html and 'data-filter-value="closing-soon"' in html
+    assert "row.dataset.closingSoon" in html
+    assert html.count("Role 4") >= 1  # a job with no deadline is still listed, untagged
+
+
+def test_deadline_uses_the_viewers_timezone_and_the_soon_window_is_configurable(tmp_path):
+    inputs = _deadline_inputs(tmp_path, {"1": "2027-01-31T00:00:00+00:00"})
+    inputs["now"] = datetime(2027, 1, 20, tzinfo=timezone(timedelta(hours=-5)))  # Eastern
+    html, _ = render(**inputs)
+    assert "Apply by Jan 30" in html and "Apply before 01/30/2027 07:00 PM" in html  # Ford's own display
+    narrow, _ = render(deadline_soon_days=3, **inputs)
+    assert 'class="tag tag-deadline tag-deadline-soon"' in html
+    assert 'class="tag tag-deadline tag-deadline-soon"' not in narrow  # 11 days out > 3-day window
+
+
+def test_no_deadlines_means_no_deadline_assets(tmp_path):
+    html, _ = render(**_deadline_inputs(tmp_path, {"1": None}))
+    assert "deadline" not in html.lower()
+
+
+def test_multi_range_pay_shows_lowest_to_highest_with_each_tier_in_the_dropdown(tmp_path):
+    inputs = _deadline_inputs(tmp_path, {"1": None, "2": None})
+    data = json.loads(inputs["search_path"].read_text())
+    data["candidates"][0]["salary_evidence"] = "$184,000 - $356,500"
+    data["candidates"][0]["salary_tiers"] = [
+        {"label": "Level 4", "low": 184000, "high": 287500, "text": "184,000 USD - 287,500 USD for Level 4"},
+        {"label": "Level 5", "low": 224000, "high": 356500, "text": "224,000 USD - 356,500 USD for Level 5"},
+    ]
+    data["candidates"][1]["salary_evidence"] = "$100,000 - $120,000"  # single range: no tiers, no dropdown note
+    inputs["search_path"].write_text(json.dumps(data))
+    html, _ = render(**inputs)
+    assert '<span class="job-salary" title="184,000 USD - 287,500 USD for Level 4 | 224,000 USD - 356,500 USD for Level 5">$184,000 - $356,500</span>' in html
+    assert html.count("Pay ranges (summary shows lowest to highest):") == 1
+    assert "&bull; 184,000 USD - 287,500 USD for Level 4" in html and "&bull; 224,000 USD - 356,500 USD for Level 5" in html
+    assert html.count('<span class="job-salary">') == 1  # the single-range job stays plain
+
+
+def test_fit_and_pay_tags_only_when_enabled(tmp_path):
+    from job_hunter.config import FitConfig
+
+    inputs = _dream_inputs(tmp_path)
+    plain, _ = render(**inputs)
+    off, _ = render(fit=FitConfig(), **inputs)
+    assert plain == off and "fit-top" not in plain and "tag-pay" not in plain
+
+    search = json.loads(inputs["search_path"].read_text())
+    search["candidates"][0]["salary_max"] = 120000
+    search["candidates"][1]["salary_max"] = 200000
+    inputs["search_path"].write_text(json.dumps(search))
+    judged = json.loads(inputs["assessments_path"].read_text())
+    for a in judged:  # assessments made by the judging prompt: 80 + core + level match = Top pick
+        a.update(domain_fit="core", seniority_fit="match", blockers=[])
+    inputs["assessments_path"].write_text(json.dumps(judged))
+    html, _ = render(fit=FitConfig(enabled=True), **inputs)
+    assert html.count("tag-fit-top") >= 3  # css rule + the two score-80 rows' tags
+    assert 'data-fit-top="1"' in html and 'data-pay="low"' in html and 'data-pay="ok"' in html
+    assert 'data-filter-value="fit-top"' in html and "row.dataset.fitTop" in html
+    assert ">$120K</span>" in html and ">$200K</span>" in html
+
+    live, _ = render(fit=FitConfig(enabled=True), live=True, live_state=_live_state(), **inputs)
+    assert 'data-filter-value="pay-ok"' in live and "row.dataset.fitTop" not in live
+    core = (Path(__file__).parent.parent / "scripts/templates/radar_live_core.js").read_text()
+    assert "facts.fitTop" in core and "facts.payOk" in core
+
+
+    # show_pay: false keeps the tiers but drops the pay tag, its data attribute and its chip
+    nopay, _ = render(fit=FitConfig(enabled=True, show_pay=False), **inputs)
+    assert "tag-fit-top" in nopay and 'data-fit-top="1"' in nopay
+    assert ">$120K</span>" not in nopay and ">$200K</span>" not in nopay
+    assert 'data-pay="low"' not in nopay and 'data-pay="ok"' not in nopay
+    assert 'data-filter-value="pay-ok"' not in nopay and 'data-filter-value="fit-top"' in nopay
+    nopay_live, _ = render(fit=FitConfig(enabled=True, show_pay=False), live=True, live_state=_live_state(), **inputs)
+    assert 'data-filter-value="pay-ok"' not in nopay_live
+
+
+def test_dream_by_pay_alone_does_not_lower_the_top_pick_bar():
+    import render_radar
+
+    from job_hunter.config import FitConfig
+    from job_hunter.dream import DreamDecision
+
+    cfg = FitConfig(enabled=True)
+    judged = {"score": 72, "domain_fit": "core", "seniority_fit": "match", "blockers": []}
+    pay_only = DreamDecision("dream", ("salary: $200,000",))
+    title = DreamDecision("dream", ("title: supervisor", "salary: $200,000"))
+    assert render_radar._fit_decision({}, judged, cfg, pay_only).tier == "likely"
+    assert render_radar._fit_decision({}, judged, cfg, title).tier == "top"
+
+
+def test_live_bar_does_not_swallow_clicks_meant_for_rows(tmp_path):
+    """The fixed status bar's own box is as wide as its widest child; without pointer-events: none on
+    the container, the empty space beside a narrower pill blocked a row's "View posting" link."""
+    html, _ = _live_html(tmp_path)
+    assert ".live-bar { pointer-events: none; }" in html
+    assert ".live-bar > * { pointer-events: auto; }" in html
+
+
+def test_live_track_pill_opens_a_status_menu_without_expanding_the_row():
+    from pathlib import Path
+
+    root = Path(__file__).parents[1] / "scripts"
+    assert ".app-menu {" in (root / "render_radar.py").read_text(encoding="utf-8")
+    js = (root / "templates" / "radar_live_ui.js").read_text(encoding="utf-8")
+    assert "buildStatusMenu" in js and "Notes & date" in js

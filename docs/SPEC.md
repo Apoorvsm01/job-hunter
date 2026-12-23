@@ -130,7 +130,11 @@ optional `payload`/`params`; `items_path` (dot-separated path to the posting lis
 (maps normalized names — `id`, `title`, `url`, `location`, `city`, `state`, `country`,
 `department`, `employment_type`, `posted_at` — to response paths); `detail_base_url`,
 `listing_description_path`, or `detail_description_path`; Oracle HCM's `paginate: true` +
-`total_path` (§5.1); the opt-in `public_url_template` (§5.4).
+`total_path` (§5.1); the opt-in `public_url_template` (§5.4); and the detail-record mappings below
+(see §3.5 "Field mappings", the place to look when a mapped field stops arriving):
+`detail_deadline_path` (→ `application_deadline`), `detail_department_path` (→ `department`),
+`expect_detail_fields` / `expect_listing_fields` / `expect_detail_min_sample` (coverage warning), and Workday's
+`department_facet` (§3.5).
 
 HTML adapters accept: `list_url`, `card_selector`, `link_selector`, `title_selector`,
 `location_selector`, `id_attribute`, `next_selector`, `page_parameter`/`page_size` (row-offset
@@ -140,7 +144,64 @@ pagination) or `page_number_parameter` (1-indexed page-number pagination), `post
 `html_paginated` key plus `wait_selector`.
 
 Use `scripts/endpoint_probe.py` (or curl) during development to inspect a candidate endpoint
-before writing config for it — never hand-invent an endpoint shape (§5.23).
+before writing config for it — never hand-invent an endpoint shape (§5.24).
+
+### 3.5 Field mappings: what each source's payload feeds, and how a break shows up
+
+Each adapter maps a few fields of its source's response onto the typed `Job` fields; everything
+else is kept in `jobs.extras` (`extras.py`: `{"listing": ..., "detail": ...}`, empties and
+description text dropped, strings > 2000 chars dropped with the key named in `_omitted_long`, ~20KB
+cap) so a later mapping is a local read, not a re-fetch. One key is read back by code:
+`extras["detail"]["pay_text"]` is pay wording a site keeps outside its description (Apple's `postingFooters`
+"Pay & Benefits" entry); `extras.salary_source_text()` appends it to the description for `evaluate_salary`, in
+both the collector and `reevaluate_salary()`. It lives in extras so `content_hash` (hence review caching) is
+untouched; stored jobs gain it only on a detail refetch (`search --companies apple --refresh-details`, then
+`reevaluate-salary`). Mappings that are *not* a plain listing field, and where the data comes from:
+
+| Source | Typed field | Source field | Where | Notes |
+|---|---|---|---|---|
+| Ford (Oracle HCM) | `department` | `Category` (a coarse function, e.g. "PD Operations and Quality", "Manufacturing", "Enterprise Technology"; ~83% filled) | **detail** call only (`detail_department_path`) | The listing's `JobFunction`/`Category`/`JobFamily`/`ManagerLevel` are null on every item. `JobFunction` (finer, e.g. "Industrial and Occupational Ergonomics") is in `extras`. Feeds `prefilter` (positive gate and `soft_exclude_terms` read title + department), so it can change which jobs pass. |
+| GM (Workday native) | `department` | listing facet `jobFamily` (55 values, e.g. "Systems Engineering", "Software Engineering") | **listing**, one extra pass (`department_facet`, `WorkdayAdapter._apply_department_facet`) | Workday never states a family on the job, only as a facet, so each facet value is queried once (~69 extra requests per GM run). Opt-in per source. Measured on the real prefilter: GM +18 gains / 0 losses; Nvidia +25/-16 (a family named "Program Manager" admits HR/Real Estate roles) and Caterpillar/Valeo (no genuine gain) are deliberately left off. A failed facet pass never fails the listing: departments stay empty and `expect_listing_fields: {department: 0.7}` raises a warning. |
+| Ford (Oracle HCM) | `application_deadline` | `ExternalPostedEndDate` | **detail** call only (`detail_deadline_path`) | Midnight UTC, displayed in the viewer's timezone ("01/30/2027 7:00 PM" Eastern is 01/31 00:00Z). Display-only. |
+
+How the collector handles detail-only fields: a field set by a fresh detail fetch is **kept from the
+stored row** when a run skips the detail fetch (`collector.py`: department falls back to
+`prior["department"]`, the deadline to `prior["application_deadline"]`), so only a *new or
+refreshed* job ever changes it. Existing jobs get a value the first time their detail is refetched:
+`job-hunter search --companies ford --refresh-details`.
+
+**Source field audit (2026-11-15, from stored text plus one live read per source).** What each source states
+for deadline / level / department, and what is wired (W) or still a suggestion (S):
+
+| Source | Deadline | Level | Department |
+|---|---|---|---|
+| Ford (Oracle HCM) | W: detail `ExternalPostedEndDate` | W: `fordcareers.co/LL<n>` (~20%), `salary grade <n>` (~60%) in text | W: detail `Category` |
+| Caterpillar, Nvidia, GM, Valeo (Workday native) | W: detail `endDate` (Valeo, Caterpillar carry one; the Nvidia job probed had none) | none in payload. Nvidia **states Level in its pay text**, `... USD for Level 4, and ... USD for Level 5` (1,015 of 2,298 jobs; top level: L5 472, L4 301, L6 107): rule-able (S, needs your threshold). GM: `This Level N role` (~13 jobs). Caterpillar: none ("Salary Grade 2/3" is training boilerplate; 54 titles end I/II/III). | none per job, but the listing has **facets** (`jobFamilyGroup`/`jobFamily`: Caterpillar 18, Nvidia 15, GM 22/55, Valeo 19). A per-facet query would map job to family: (S) |
+| Honda (Phenom) | none found | `Career Level: N` in text (36 of 430), I/II titles | listing `department` (already mapped, 396 of 430) |
+| PACCAR (SuccessFactors RMK) | none found | none | none (SuccessFactors page has no field) |
+| Stellantis (ADP) | none | none | none: `organizationalUnits`, `workLocations`, `postingLocations` are empty on all 472 items |
+
+Status of the audit's suggestions: (1) Workday family facets to department: **done for GM only** (table above; the measurement is why the rest are off); (2) Nvidia/GM level rules: **no rule yet** (needs thresholds); Nvidia's Levels are stored as `salary_tiers`
+labels ("Level 4", "Level 5") and in the description; (3) **done**: `WorkdayAdapter.fetch_detail` appends Workday `additionalLocations` to the detail's `location_raw` (`; `-joined), so a non-U.S. primary site with a U.S. additional site is eligible (Hitachi: 20 jobs; none stay hidden, a job with no U.S. site anywhere stays ineligible). It applies to every Workday-native source, so re-run `search --companies <key> --refresh-details` for existing ones to apply it. Originally: Workday `additionalLocations` (Nvidia lists e.g.
+`["US, TX, Austin", "US, Remote"]` while the listing says "4 Locations") is captured in `extras` from the next run, so a
+later check can tell whether a non-US *primary* location is wrongly hiding US-eligible jobs (nothing changes until
+then); (4) **done**: `salary.py` groups every range in one pay passage (<= 300 chars apart, same hourly/annual kind;
+~24% of postings with pay, e.g. Nvidia per Level, Microsoft/Intuitive per region): `salary_min`/`salary_max` are the
+smallest low and largest high, `salary_evidence` the overall span ("$184,000 - $356,500"), `salary_tiers` keeps each
+range in its own wording, and the radar shows the span in the row (hover for the tiers) and a "Pay ranges" list in the
+expanded dropdown. `job-hunter reevaluate-salary` backfills stored jobs locally from their descriptions.
+
+**Knowing when a mapping breaks.** A company can declare `expect_detail_fields: {department: 0.5}`
+(minimum filled fraction, per `JobDetail` field). After each run's detail fetches,
+`health.detect_field_coverage` compares the fields' fill rate over the details fetched *this run*
+(skipped when fewer than `expect_detail_min_sample`, default 10, were fetched, so a quiet day proves
+nothing) and, on an otherwise clean run, downgrades the source to a **`warning`** with a message like
+`Detail field coverage dropped: department filled for 3/120 fetched details (expected >= 50%)`.
+Jobs are kept; as with a count-drop warning, `mark_missing` and the count baseline are skipped for
+that run. It shows in `job-hunter source-status`, `source-test`, and the radar's Collection Issues.
+To adjust: re-inspect the live payload (`scripts/endpoint_probe.py` / curl the detail URL), fix
+`detail_department_path`, then refetch. If the field is legitimately sparse, lower the threshold
+rather than removing the check. Ford's threshold is 0.5 against ~83% observed.
 
 ---
 
@@ -184,6 +245,7 @@ is judged still valid.
 | `successfactors_rmk` | `SuccessFactorsRmkAdapter` | SAP SuccessFactors career-site JSON |
 | `successfactors_rmk_v2` | `SuccessFactorsRmkV2Adapter` | same underlying SuccessFactors RMK ("Job2Web") platform, but the newer client-rendered web-component search widget: unauthenticated `POST .../services/recruiting/v1/jobs`, paginated by a body `pageNumber`, plus a plain-HTML detail page needing label-matched (not CSS-positional) parsing — see §5.12 |
 | `lever` | `LeverAdapter` | Lever public JSON API |
+| `rippling` | `RipplingAdapter` | Rippling ATS public board API (`api.rippling.com/platform/api/ats/v1/board/<slug>/jobs`) — subclasses `json_api.ConfigurableJsonAdapter` to merge the list's per-location duplicate rows and read date/description/pay from the per-job record — see §5.23 |
 | `ashby` | `AshbyAdapter` | Ashby public posting API (`api.ashbyhq.com/posting-api/job-board/<org>`) — bare alias like `lever`, pure config, no bespoke code |
 | `greenhouse` | `GreenhouseAdapter` | Greenhouse public Job Board API (`boards-api.greenhouse.io/v1/boards/<token>/jobs`) — subclasses `json_api.ConfigurableJsonAdapter` only to unescape its HTML-entity-double-encoded `content` field |
 | `oracle_hcm` | `OracleHcmAdapter` | Oracle HCM REST, subclasses `json_api.ConfigurableJsonAdapter` with pagination (`config: {paginate: true, total_path: ...}`) |
@@ -217,13 +279,13 @@ All adapters inherit `JobAdapter` (`adapters/base.py`), which supplies retry-wit
 (`request()`), and a default `healthcheck()`. Adapters implement `fetch_summaries()` (required)
 and optionally `fetch_detail()`.
 
-### 5.2 Currently configured companies (81, `config/companies.yaml`)
+### 5.2 Currently configured companies (97, `config/companies.yaml`)
 
 Live, current numbers: `uv run job-hunter source-status`. **Every row is deterministic Python —
 none of it runs an LLM**; collection always executes as plain `asyncio`/httpx/selectolax(/Scrapling)
 code, identically on every run. The only LLM involvement anywhere in the system is later and
 separate: `job-reviewer` scoring the JSON output against a resume — it reads this data, it doesn't
-produce it. Getting a *new* source working still takes one-time reverse-engineering (§5.23), but
+produce it. Getting a *new* source working still takes one-time reverse-engineering (§5.24), but
 that's a cost paid once per company, not per search.
 
 | Key | Company | Adapter | Posted date | Tools used |
@@ -231,6 +293,7 @@ that's a cost paid once per company, not per search.
 | honda | American Honda Motor Co. | phenom | Yes (`postedDate`/`datePosted`, exact — the two disagree, see §5.7) | httpx only — embedded SEO JSON + JSON-LD; real pagination params are `from`/`s`, not the commonly-guessed `start`/`num` |
 | toyota | Toyota Motor North America | workday | Yes (`startDate`) | httpx only (Workday native JSON API) |
 | gm | General Motors | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, no bot protection; `stealth_html` was dropped entirely once this was found |
+| kla | KLA Corporation | workday | Yes (`startDate` from detail; listing `postedOn` is relative text) | httpx only — public unauthenticated Workday CXS API (Workday-native site, no hidden backend) |
 | ford | Ford Motor Company | oracle_hcm | Yes (`PostedDate`) | httpx only — Oracle HCM public REST, offset-paginated, ~824 jobs |
 | stellantis | Stellantis | adp_recruiting | Yes (`postingDate`) | httpx only — ADP Recruiting Management public two-call handshake, ~1,006 requisitions (§5.10) |
 | nissan | Nissan | workday | Yes (`startDate`) | httpx only (Workday) |
@@ -263,7 +326,7 @@ that's a cost paid once per company, not per search.
 | magna | Magna International | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API (1,379 jobs); front end is Workday's newer `myworkdaysite.com/recruiting/<tenant>/<site>` shape rather than the older `wdN.myworkdayjobs.com/<site>` one, native CXS host unaffected |
 | aptiv | Aptiv | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (729 jobs) |
 | stoneridge | Stoneridge | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (72 jobs) |
-| autodesk | Autodesk | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (423 jobs) |
+| autodesk | Autodesk | eightfold | Yes (`creationTs`; `postedTs` is re-stamped, so unused) | httpx only — public Eightfold pcsx API on jobs.autodesk.com (moved from Workday 2026-12), U.S. facet, 163 jobs |
 | daimler_trucks | Daimler Truck North America | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API, already the native candidate-facing host (72 jobs) |
 | slate | Slate Motors | workday | Yes (`postedOn`/`startDate`) | httpx only — public unauthenticated Workday CXS API (119 jobs); tenant slug `recar` is an unrelated legal-entity name, not a different company (confirmed via the sample job) |
 | subaru | Subaru of America | oracle_hcm | Yes (`PostedDate`) | httpx only — same Oracle Fusion Recruiting Cloud platform as ford/denso, different tenant host/siteNumber (60 jobs) |
@@ -271,10 +334,12 @@ that's a cost paid once per company, not per search.
 | meta | Meta | **unsupported** | n/a | robots.txt explicitly prohibits automated collection without Facebook's written permission; job search only renders via an internal Comet/Relay GraphQL contract — see §5.7 |
 | zf | ZF Friedrichshafen AG | zf | Yes (JobPosting microdata, Java `Date.toString()`) | httpx + selectolax — classic SuccessFactors RMK listing table (166 US jobs) reused from `html_paginated`, one bespoke `posted_at` override for a non-JSON-LD microdate; given `career5.successfactors.eu` listing URL was a dead end, real site found via the sample job's own host (§5.14) |
 | ornl | Oak Ridge National Laboratory | zf | Yes (JobPosting microdata, Java `Date.toString()`) | httpx + selectolax — classic SuccessFactors RMK listing table (131 jobs, all U.S.) via the `zf` adapter's microdata `posted_at` override, config only; given `career-hcm20.ns2cloud.com` Career Site Builder listing URL was a dead end, real site found via the sample job's own host `jobs.ornl.gov` (§5.14) |
+| benteler | BENTELER | zf | Yes (JobPosting microdata `datePosted`, Java `Date.toString()` format, detail page only) | httpx only — classic server-rendered RMK `tr.data-row` table at `/search/` (the given `/go/Professionals/...` is one category of it); `optionsFacetsDD_country=US` is a real facet (US 48 vs DE 61 of 127), `startrow` pagination 25/page; `zf` reused via config alone. Listing not confirmed newest-first, so no early-stop |
 | schaeffler | Schaeffler | zf | Yes (JobPosting microdata `datePosted`, stable on re-fetch but clustered in the last month — same "republish" caveat as zf) | httpx + selectolax — classic server-rendered SuccessFactors RMK `/search/` page in its *tile* variant (`li.job-tile`, 100/page, city-only location), reusing the `zf` adapter via config; `optionsFacetsDD_country=US` verified exact (695 -> 226); the widget's `/services/recruiting/v1/jobs` API is CSRF-gated and robots.txt-disallowed, so not used; given Vitesco sample (req 42488) is not on this board |
 | hella | Forvia Hella | csod | Yes (`postingEffectiveDate` / JobPosting JSON-LD `DatePosted`) | httpx only — Cornerstone OnDemand, a new platform family; a short-lived anonymous JWT embedded in the plain careersite page's own HTML is replayed as a Bearer token on a public search API (488 jobs, 33 US), full description from each job's own JSON-LD detail page (§5.15) |
 | cnh | CNH Industrial | successfactors_rmk_v2 | Yes (`unifiedStandardStart`, "M/D/YY") | httpx only — same platform/API shape as bmw, reused via config; needed one shared-adapter addition (an `itemprop="description"` fallback) since CNH's detail page has no labeled `.joblayouttoken` for its description (173 US jobs; pagination confirmed non-deterministic run-to-run, see §5.7) |
 | danfoss | Danfoss | successfactors_rmk_v2 | Yes (`unifiedStandardStart`, "D/M/YYYY" — en_GB is the only served locale, so config sets `date_format: "%d/%m/%Y"`) | httpx only — client-rendered "unified" RMK site (`/search/` has no job rows, also with `?unified=legacy`); same unauthenticated `POST .../services/recruiting/v1/jobs` and detail template as bmw/cnh, reused via config plus a new optional `date_format`. **Disclosed: the site's robots.txt has `Disallow: /services/`**, so the listing API is robots-disallowed (maintainer's explicit choice; the allowed alternative is `/sitemap.xml`, 684 job URLs, but it has no dates and needs a new adapter + ~684 GETs/run). `location: "United States"` is a real filter (623 -> 233), 10/page so `max_pages: 30`; pagination is non-deterministic run-to-run like cnh (two scans of 233 gave 206 and 180 unique ids; see §5.7) |
+| vector | Vector Informatik | discovered_api | Yes (`datePosted`, matches the SF listing start date) | httpx only — join.vector.com is SF Job2Web but fully client-rendered; the page's own XHR hits an Azure Search index (`POST production.api.recruiting-solutions.org/search`) that returns the full description, dates and addresses in one call, authorised by a static public frontend key + `customerid` header (maintainer-approved; same category as Ashby/Bosch). Replaces the earlier SF `/services/` listing (robots-disallowed, no descriptions). 8 U.S. jobs (Detroit, Providence); location is city + country only. Needed a generic opt-in `headers` config in the json_api kernel |
 || faurecia | Forvia Faurecia | eightfold | Yes (`t_create`, confirmed monotonic — NOT `t_update`) | httpx only — same Eightfold platform as deere but an older API generation (flat response, snake_case fields, absolute detail URL, id-in-path detail fetch); `eightfold.py` generalized to auto-detect both shapes (111 US jobs) |
 || fanuc | FANUC America | adp_recruiting | Yes (`postingDate`) | httpx only — ADP Recruiting Management public two-call handshake, same adapter as stellantis; 43 requisitions, all in one `$top=100` call, confirmed sorted newest-first (early-stop viable) |
 || rivian | Rivian | icims_attract | Yes (`posted_date`, confirmed sorted newest-first) | httpx only — iCIMS "Attract" widget's own same-origin `/api/jobs`, found by rendering once and reading its XHR calls; full description inline, no detail fetch needed (738 jobs) |
@@ -317,6 +382,14 @@ that's a cost paid once per company, not per search.
 | torc_robotics | Torc Robotics | greenhouse | Yes (`first_published`) | httpx only — job-boards.greenhouse.io/torcrobotics is already Greenhouse's own public host, no front end to see through; same shape as anthropic/scout_motors/may_mobility (52 jobs) |
 | hyundai_mobis | Hyundai MOBIS | paylocity | Yes (`PublishedDate`, JSON-LD `datePosted` confirmed a stable but wrong +5h and not used) | httpx + selectolax — a new platform family, Paylocity Recruiting (§5.20); the entire job list, with structured per-job location, is embedded in the listing's own plain HTML as `window.pageData`, no separate API; detail-page JSON-LD is confirmed absent on some jobs, so description comes from label-matched `Description`/`Requirements` divs instead (12 jobs, Mobis Technical Center of North America, Plymouth MI) |
 | newgrad_design | newgrad-jobs.com (Creatives and Design) — many employers | jobright_minisite | Yes (listing `postedAt`, ms epoch) | httpx only — the Webflow page iframes a jobright.ai Next.js minisite whose `__NEXT_DATA__` holds only 50 jobs; its "load more" calls a public JSON API found in the page's JS chunk; `position` is a real offset (0 vs 50 differ, confirmed live); ~680 jobs over 14 pages; `url` is the jobright job page (employer link hidden behind a jobright login) |
+| stryker | Stryker | workday | Yes (`startDate`/`postedOn`) | httpx only — the branded careers.stryker.com front end sits over a public Workday CXS API (`stryker.wd1.myworkdayjobs.com/StrykerCareers`, ~1,450 jobs globally); `Location_Country` = United States of America is a real facet (854 jobs vs 89 for India), applied via `applied_facets`; `public_base_url` is the native host, not the CXS JSON host |
+| nikon_slm | Nikon SLM Solutions | html_paginated | Yes (JSON-LD `datePosted`, detail page only) | httpx only — rexx systems board, plain server-rendered `/job-offers.html` (16 jobs, one page); job id hashed via `fallback_job_id`; opt-in `location_us_state_zip` rewrites bare "City ST 12345" to "City, ST, USA" (otherwise 8 real U.S. jobs were rejected by `location.py`); US board only |
+| rigetti | Rigetti Computing | lever | Yes (`createdAt`) | httpx only — public Lever postings API (`api.lever.co/v0/postings/rigetti`), 10 jobs, structured `salaryRange` on 8; quantum-computing watchlist |
+| ionq | IonQ | greenhouse | Yes (`first_published`) | httpx only — ionq.com/careers is a skin over Greenhouse (board token `ionq`), `?content=true` inlines all 99 descriptions in one request; about 40% non-U.S. (Oxford UK 22, Geneva, Seoul, Toronto…); quantum-computing watchlist |
+| dwave | D-Wave Quantum | rippling | Yes (`createdOn`, detail record only) | httpx only — Rippling ATS public board API (flat list + per-job record, §5.23); 37 jobs after merging per-location duplicate rows; every job's detail fetched; quantum-computing watchlist |
+| international | International Motors | icims_attract | Yes (`posted_date`, same value as the job page's JSON-LD `datePosted`) | httpx only — same iCIMS "Attract" `/api/jobs` widget as Rivian (§5.16); full description inline; pay from custom `tags6`/`tags7` via `pay_paths` (172 jobs, all US) |
+| mobileye | Mobileye | lever | Yes (`createdAt`) | httpx only — public Lever **EU** postings API (`api.eu.lever.co/v0/postings/mobileye`; the US host 404s), structured `country` + `workplaceType`; 166 jobs, only 2 U.S. (Detroit) at onboarding |
+| hitachi | Hitachi | workday | Yes (`startDate`; listing `postedOn` is relative text) | httpx only — careers.hitachi.com (Paradox) is a skin over a public unauthenticated Workday CXS API (`hitachi.wd1.myworkdayjobs.com`, site `hitachi`) found via the sample job's apply link. The unfiltered catalog (~4,270) hits the tenant's 2,000-result cap (Nvidia's trap), so `applied_facets` pins `locationCountry` to United States of America (743 jobs; verified as a real filter, 2000 vs 743 vs 431 for keyword `robot`). Multi-location jobs whose *primary* site is non-U.S. (e.g. Lodz, Poland) but which also list a U.S. site in `additionalLocations` are eligible (20 of 743 at onboarding; see §3.5 item 3) |
 
 Adapter mix (84 entries): workday ×16, greenhouse ×13, successfactors_rmk ×8, ashby ×6, oracle_hcm ×5,
 lever ×4, eightfold ×4, unsupported ×4, html_paginated ×3, phenom ×2, adp_recruiting ×2, stealth_html ×2,
@@ -752,6 +825,13 @@ full catalog via ordinary `page`/`limit` params (`config: {paginate: true}`), a 
 pagination shape than Oracle HCM's offset-embedded-in-URL convention, which is why it's a small
 new adapter rather than pure `oracle_hcm`-style config reuse.
 
+International Motors (`careers.international.com`, formerly Navistar) runs the same widget and is
+config-only apart from pay: its ranges are not in the description but in the custom listing fields
+`tags6`/`tags7`. The opt-in `config: {pay_paths: [...]}` stores the two values as
+`extras["detail"]["pay_text"]` (read by `salary.py`, outside `content_hash`). A posting with only one
+figure (some hourly jobs) gets no salary. `posting_expiry_date`, set on a few postings, is not read as
+an application deadline.
+
 ### 5.17 The `dayforce` adapter — a public two-call CSRF handshake
 
 JTEKT's candidate portal (`jobs.dayforcehcm.com`, Ceridian Dayforce; Kubota reuses the identical
@@ -913,7 +993,41 @@ with higher job ids later, so it looks real rather than a per-request "now", but
 stable across days, and several jobs share 08-27/09-01 (probably batch publishing); no early-stop. A
 first run fetches all 103 detail pages, including non-U.S. ones.
 
-### 5.23 Adding a new source
+### 5.23 The `rippling` adapter — a Next.js front end over a flat public API that repeats rows
+
+**D-Wave** (`ats.rippling.com/d-wave-quantum/jobs`) is a Rippling ATS board. The page embeds its first
+20 jobs in `__NEXT_DATA__`, but the page is not the source: Rippling exposes two plain JSON endpoints
+with no auth or cookies. The flat legacy list `api.rippling.com/platform/api/ats/v1/board/<slug>/jobs`
+returns every job in one request, and `.../jobs/<uuid>` returns one job's full record. The newer paged
+v2 API (`ats.rippling.com/api/v2/board/<slug>/jobs?page=N`) was rejected after testing: its three
+pages returned duplicate rows across and within pages (40 rows, 32 unique of 47), so paging it would
+silently drop jobs.
+
+`RipplingAdapter` subclasses `ConfigurableJsonAdapter` for three reasons, each confirmed live:
+
+- **The list repeats a job once per work location** (47 rows, 37 jobs). Rows are merged by `uuid` and
+  their location labels joined, so one job is one summary.
+- **The list has no date and no description.** The per-job record has `createdOn` (the posting date),
+  the description split across `description.role` and `description.company` (job-specific text is
+  read first), `workLocations` and `department.name`. Because the list has no `posted_at`, every
+  job's detail is fetched (no recency shortcut): ~40 small requests for this board.
+- **Pay is in structured `payRangeDetails`** for some jobs (9 of 37) and in description text for
+  others. Only per-year USD pairs with start <= end become pay text (in `extras`, so the description
+  and its `content_hash` are untouched); an hourly or non-USD figure is never guessed into an annual
+  dollar one.
+
+Caveats: titles end in a requisition number ("[665]"), kept as posted. `employmentType` is kept in
+`extras` only, because the collector reads employment type from the listing, which has none. A job's
+location can be several strings ("Hybrid (New Haven, CT, US); New Haven, CT"); `location.py` reads
+each. Booked here as a general `location.py` fix found while onboarding: a state code now also ends
+at `)` or `;` ("Hybrid (Boca Raton, FL)", "Boca Raton, FL; FL" were rejected as non-U.S.). It applies
+to unambiguous codes only: CA/IN/GA and the other codes that are also country codes keep the old,
+narrower boundary, so "(Burnaby, British Columbia, CA)" does not become California. Measured across
+all 56,939 stored jobs before shipping: exactly 3 flipped, all correct. Not fixed (separate, existing):
+"Burnaby, British Columbia, CA" with no parentheses still reads as California, because Canadian
+provinces are not in the non-U.S. evidence list.
+
+### 5.24 Adding a new source
 
 A one-time reverse-engineering step, not something that happens on every search: fetch the plain
 page (`scripts/endpoint_probe.py` or curl) to check for a real JSON API or clean static HTML
@@ -1144,7 +1258,9 @@ rows forever. `--output-dir` and `--no-state` make a run side-effect free.
 ### 8.1 `jobs` — one row per `(source_key, job_id)`
 
 Full normalized record (title, location fields, `us_eligible`, `location_confidence/evidence`,
-`visa_sponsorship`/`sponsorship_evidence`, department, description, salary fields, `content_hash`,
+`visa_sponsorship`/`sponsorship_evidence`, department, description, salary fields,
+`application_deadline` (migration v6), `extras` (migration v7, JSON), `salary_tiers` (migration v8, JSON:
+every range of a multi-range posting, each `{label, low, high, text}`), `content_hash`,
 `first_seen_at`, `last_seen_at`, `status` [`active`/`closed`], `missing_count`). Upserted with
 `is_new`/`is_changed` computed from the prior row's `content_hash`. A job is marked `closed` after
 3 consecutive runs missing from a healthy source's listing (`mark_missing`); it stays `active`
@@ -1536,7 +1652,7 @@ stops — this is a safe, idempotent skill to invoke any time, not only right af
 ### 11.2 Resume and outreach (skills + JD export)
 
 Two skills, `resume-generator` and `outreach-writer`, turn a collected job plus the owner's master
-resume into a tailored resume (HTML + PDF) and outreach copy (email, cover letter). Python owns
+resume into a tailored resume (HTML + PDF) and outreach copy (email, LinkedIn message, cover letter). Python owns
 retrieval and mechanics; the skills own the writing. No Word/`.docx` path, no hook, no MCP.
 
 **Data layout** (personal inputs under git-ignored `config/resume/`, generated outputs under git-ignored `data/`):
@@ -1626,9 +1742,9 @@ changed target does not fit.
   initials of a multi-word folder name, a one-word name kept whole, legal suffixes skipped; a
   `[abbrev: SHORT] Company_Name` bullet in `personalization.md` overrides it; the folder keeps the full name), one `resume_log.csv` row, and a report of paths, pages, fill and applied
   personalization. Next: `outreach-writer`.
-- `outreach-writer` - input: a JD (file, company folder or pasted), which deliverable(s) (email, cover
-  letter, both), optional free-text instructions, `--project`. Output in `data/output/<Company>/`:
-  `<LastName>_Email_<CompanyTag>_<YYYY-MM-DD>.txt` and `<FirstName>_CL-<CompanyTag>-<RoleToken>_<YYYY-MM-DD>.pdf`
+- `outreach-writer` - input: a JD (file, company folder or pasted), which deliverable(s) (email, LinkedIn
+  message, cover letter, both), optional free-text instructions, `--project`. Output in `data/output/<Company>/`:
+  `<LastName>_Email_<CompanyTag>_<YYYY-MM-DD>.txt`, `<LastName>_LinkedIn_<CompanyTag>_<YYYY-MM-DD>.txt` and `<FirstName>_CL-<CompanyTag>-<RoleToken>_<YYYY-MM-DD>.pdf`
   (plus `.html` build artifact and `.txt` copy), and a report of word counts and applied
   personalization. It stops when `resume-files` or `contact` fails.
 
@@ -1676,7 +1792,7 @@ profile's `contact:` block, writes PDFs into `data/output/<Company>/` and append
   Server running locally (or reachable on the LAN) before `job-reviewer` can score anything.
 - The company catalog's history: started from 22 originally requested companies, gained Woven by
   Toyota (onboarded later), and dropped Audi and Mercedes-Benz entirely (neither ever had a working
-  endpoint) — 21 total, then grown steadily via the `onboard-source` skill (§5.23) with each new
+  endpoint) — 21 total, then grown steadily via the `onboard-source` skill (§5.24) with each new
   company's live count, mechanism, and any caveats recorded in its own row/subsection under §5.2 —
   see that section (or `uv run job-hunter source-status`) for the current, authoritative count
   rather than a number restated here that would only go stale again.

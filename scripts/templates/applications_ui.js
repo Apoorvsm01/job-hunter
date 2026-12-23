@@ -204,6 +204,30 @@
   var reloadLink = $('live-reload-link');
   if (reloadLink) reloadLink.addEventListener('click', function (evt) { evt.preventDefault(); location.reload(); });
 
+  // Filters: by default the rejected and withdrawn rows are hidden. Applied on load and when a
+  // filter changes, never when a row's own status is edited, so a row never vanishes under you.
+  function applyFilters() {
+    var st = $('app-filter-status'), co = $('app-filter-company');
+    var status = st ? st.value : '', company = co ? co.value : '';
+    var shown = 0, total = 0;
+    rowsList().forEach(function (row) {
+      total += 1;
+      var ok = true;
+      if (status === 'active') ok = row.dataset.status !== 'rejected' && row.dataset.status !== 'withdrawn';
+      else if (status) ok = row.dataset.status === status;
+      if (ok && company && row.dataset.company !== company) ok = false;
+      row.hidden = !ok;
+      if (ok) shown += 1;
+    });
+    var none = $('app-filter-empty');
+    if (none) none.hidden = !(total > 0 && shown === 0);
+  }
+  ['app-filter-status', 'app-filter-company'].forEach(function (id) {
+    var el = $(id);
+    if (el) el.addEventListener('change', applyFilters);
+  });
+
   updateCounts();
+  applyFilters();
   sync.flush();
 })();

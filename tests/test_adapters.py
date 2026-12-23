@@ -22,12 +22,14 @@ from job_hunter.adapters.oracle_hcm import OracleHcmAdapter
 from job_hunter.adapters.paycom import PaycomAdapter
 from job_hunter.adapters.paylocity import PaylocityAdapter
 from job_hunter.adapters.phenom import PhenomAdapter
+from job_hunter.adapters.rippling import RipplingAdapter, pay_text_from_pay_ranges
 from job_hunter.adapters.smartrecruiters import SmartRecruitersAdapter
 from job_hunter.adapters.successfactors_rmk_v2 import SuccessFactorsRmkV2Adapter
 from job_hunter.adapters.ultipro import UltiProAdapter
 from job_hunter.adapters.workday import WorkdayAdapter
 from job_hunter.adapters.ycombinator import YCombinatorAdapter
 from job_hunter.config import CollectionConfig, CompanyConfig
+from job_hunter.location import evaluate_location
 from job_hunter.models import JobSummary, WorkArrangement
 from job_hunter.normalizer import parse_flexible_date
 from job_hunter.salary import evaluate_salary
@@ -235,6 +237,69 @@ async def test_ashby_reads_structured_location_and_work_arrangement():
     assert jobs[0].city == "San Francisco"
     assert jobs[0].work_arrangement == WorkArrangement.HYBRID
     assert detail.description == "<p>Build things.</p>"
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_json_api_posts_configured_headers_and_payload():
+    """Vector's page calls an Azure Search index (POST .../search) whose static public key and
+    customerid ride in request headers; the kernel's opt-in `headers` config must send them."""
+    url = "https://api.example/search"
+    route = respx.post(url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "value": [
+                    {
+                        "jobId": "632-en_GB",
+                        "title": "Project Engineer",
+                        "link": "https://example.com/invite/632",
+                        "datePosted": "2026-09-17T16:05:15Z",
+                        "country": "United States",
+                        "addresses": [{"city": "Detroit"}],
+                        "description": "<p>Do things.</p>",
+                    }
+                ]
+            },
+        )
+    )
+    company = CompanyConfig(
+        key="example",
+        company="Example",
+        adapter="discovered_api",
+        config={
+            "list_url": url,
+            "method": "POST",
+            "headers": {"x-api-key": "pk_test", "customerid": "example-prod"},
+            "payload": {"search": "*", "skip": 0},
+            "items_path": "value",
+            "public_url_template": "https://example.com/job/{id}",
+            "fields": {
+                "id": "jobId",
+                "title": "title",
+                "url": "link",
+                "location": "addresses.0.city",
+                "country": "country",
+                "posted_at": "datePosted",
+            },
+            "listing_description_path": "description",
+        },
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = adapters_pkg.adapter_class("discovered_api")(
+            company, client, CollectionConfig(max_retries=0)
+        )
+        jobs = await adapter.fetch_summaries()
+        detail = await adapter.fetch_detail(jobs[0])
+    sent = route.calls.last.request
+    assert sent.headers["x-api-key"] == "pk_test"
+    assert sent.headers["customerid"] == "example-prod"
+    assert json.loads(sent.content) == {"search": "*", "skip": 0}
+    assert jobs[0].job_id == "632-en_GB"
+    assert jobs[0].url == "https://example.com/job/632-en_GB"
+    assert jobs[0].location_raw == "Detroit"
+    assert jobs[0].posted_at is not None
+    assert detail.description == "<p>Do things.</p>"
 
 
 @pytest.mark.asyncio
@@ -579,6 +644,8 @@ async def test_phenom_detail_appends_embedded_pay_range():
         detail = await adapter.fetch_detail(summary)
     assert "Validate ADAS features" in detail.description
     assert "$84,500.00 - $105,600.00" in detail.description
+    # the page's other JSON-LD fields ride along in extras; the description is already stored
+    assert detail.extras and "description" not in detail.extras
     result = evaluate_salary(detail.description)
     assert (result.min_value, result.max_value) == (84500.0, 105600.0)
 
@@ -726,6 +793,41 @@ async def test_oracle_hcm_concatenates_multiple_description_fields():
         detail = await adapter.fetch_detail(jobs[0])
     assert "Build ADAS features." in detail.description
     assert "Visa sponsorship is not available" in detail.description
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_oracle_hcm_detail_reads_application_deadline_when_configured():
+    """Ford's "Apply Before" lives only in the per-job detail call (ExternalPostedEndDate); a null
+    value means no deadline, and a source that doesn't configure the path never reports one."""
+    base = "https://jobs.example/reqs?onlyData=true&finder=findReqs;offset=0"
+    respx.get(base).mock(return_value=httpx.Response(200, json=_oracle_page(["1", "2"], total=2)))
+    respx.get("https://jobs.example/details/1").mock(return_value=httpx.Response(
+        200, json={"ExternalDescriptionStr": "A", "Category": "Manufacturing", "ExternalPostedEndDate": "2027-01-31T00:00:00+00:00"}))
+    respx.get("https://jobs.example/details/2").mock(return_value=httpx.Response(
+        200, json={"ExternalDescriptionStr": "B", "ExternalPostedEndDate": None}))
+
+    def company(**extra):
+        return CompanyConfig(key="ford", company="Ford", adapter="oracle_hcm", config={
+            "paginate": True, "list_url": base, "items_path": "items.0.requisitionList",
+            "total_path": "items.0.TotalJobsCount", "detail_base_url": "https://jobs.example/details/",
+            "detail_description_path": ["ExternalDescriptionStr"],
+            "fields": {"id": "Id", "title": "Title", "url": "Id", "location": "PrimaryLocation"}, **extra,
+        })
+
+    async with httpx.AsyncClient() as client:
+        adapter = OracleHcmAdapter(company(detail_deadline_path="ExternalPostedEndDate", detail_department_path="Category"), client, CollectionConfig(max_retries=0))
+        jobs = await adapter.fetch_summaries()
+        with_deadline = await adapter.fetch_detail(jobs[0])
+        without = await adapter.fetch_detail(jobs[1])
+        unconfigured = await OracleHcmAdapter(company(), client, CollectionConfig(max_retries=0)).fetch_detail(jobs[0])
+    assert with_deadline.department == "Manufacturing"  # detail_department_path: Category
+    assert without.department is None
+    # everything the typed fields don't keep rides along in extras, minus the description field
+    assert with_deadline.extras == {"Category": "Manufacturing", "ExternalPostedEndDate": "2027-01-31T00:00:00+00:00"}
+    assert with_deadline.application_deadline.isoformat() == "2027-01-31T00:00:00+00:00"
+    assert without.application_deadline is None
+    assert unconfigured.application_deadline is None
 
 
 def _smartrecruiters_page(job_ids: list[str], total: int) -> dict:
@@ -1046,6 +1148,65 @@ async def test_workday_native_skips_malformed_rows_instead_of_failing_source():
             await adapter.fetch_summaries()
 
 
+async def _workday_detail_location(info: dict):
+    list_url = "https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/jobs"
+    respx.post(list_url).mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "total": 1,
+                "jobPostings": [
+                    {
+                        "title": "Engineer",
+                        "externalPath": "/job/Lodz/Engineer_JR-1",
+                        "jobId": "JR-1",
+                        "locationsText": "2 Locations",
+                        "postedOn": "Posted Today",
+                    }
+                ],
+            },
+        )
+    )
+    respx.get("https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/job/Lodz/Engineer_JR-1").mock(
+        return_value=httpx.Response(200, json={"jobPostingInfo": {"jobDescription": "x", **info}})
+    )
+    company = CompanyConfig(
+        key="tenant",
+        company="Tenant",
+        adapter="workday",
+        config={"workday_native": True, "list_url": list_url},
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = WorkdayAdapter(company, client, CollectionConfig(max_retries=0))
+        jobs = await adapter.fetch_summaries()
+        return await adapter.fetch_detail(jobs[0])
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("additional", "eligible"),
+    [
+        (["Raleigh, North Carolina, United States"], True),  # Hitachi shape
+        (["US, TX, Austin"], True),  # Nvidia shape
+        (["Berlin, Germany"], False),  # no U.S. site anywhere: stays ineligible
+        ([], False),
+    ],
+)
+async def test_workday_native_additional_locations_decide_us_eligibility(additional, eligible):
+    """A "2 Locations" job whose primary site is abroad but which also hires in the U.S. used to be
+    rejected, because only `location`/`country` (the primary) reached evaluate_location."""
+    detail = await _workday_detail_location(
+        {
+            "location": "Lodz, Lodz, Poland",
+            "country": {"descriptor": "Poland"},
+            "additionalLocations": additional,
+        }
+    )
+    decision = evaluate_location(detail.location_raw, country=detail.country)
+    assert decision.us_eligible is eligible
+
+
 @pytest.mark.asyncio
 @respx.mock
 async def test_workday_native_reads_remote_type_from_listing_and_detail():
@@ -1276,6 +1437,8 @@ async def test_html_detail_json_ld_fallback():
         jobs = await adapter.fetch_summaries()
         detail = await adapter.fetch_detail(jobs[0])
     assert detail.description == "Real description"
+    assert detail.extras == {"@context": "https://schema.org", "@type": "JobPosting",
+                             "datePosted": "2026-05-29", "employmentType": "FULL_TIME"}
     assert detail.posted_at == parse_flexible_date("2026-05-29")
     assert detail.employment_type == "FULL_TIME"
 
@@ -1491,6 +1654,8 @@ async def test_adp_recruiting_token_handshake_and_pagination():
     assert jobs[0].posted_at is not None
     assert "Build cars." in detail.description
     assert "5 years experience." in detail.description
+    # the listing item's other fields are kept for jobs.extras; the long description fields are not duplicated
+    assert jobs[0].raw["reqId"] == "1" and "jobDescription" not in jobs[0].raw and jobs[0].raw["description"]
 
 
 @pytest.mark.asyncio
@@ -2394,6 +2559,33 @@ async def test_ycombinator_sets_company_per_job_and_fetches_description():
 
 @pytest.mark.asyncio
 @respx.mock
+async def test_html_paginated_rewrites_bare_city_state_zip_location_when_opted_in():
+    """Nikon SLM's rexx board writes "Long Beach CA 90808" (no comma before the state), which
+    location.py cannot read; `location_us_state_zip` rewrites only that shape to "City, ST, USA"."""
+    html = (
+        '<article class="joboffer_container"><a href="https://jobs.example/Engineer-j1.html">Engineer</a>'
+        '<span class="job_standort">Long Beach CA 90808</span></article>'
+        '<article class="joboffer_container"><a href="https://jobs.example/Tech-j2.html">Tech</a>'
+        '<span class="job_standort">Michigan, USA</span></article>'
+    )
+    respx.get("https://jobs.example/job-offers.html").mock(return_value=httpx.Response(200, text=html))
+    company = CompanyConfig(
+        key="nikon_slm", company="Nikon SLM Solutions", adapter="html_paginated",
+        config={
+            "list_url": "https://jobs.example/job-offers.html",
+            "card_selector": "article.joboffer_container",
+            "link_selector": "a", "title_selector": "a",
+            "location_selector": "span.job_standort",
+            "location_us_state_zip": True,
+        },
+    )
+    async with httpx.AsyncClient() as client:
+        jobs = await HtmlPaginatedAdapter(company, client, CollectionConfig(max_retries=0)).fetch_summaries()
+    assert [j.location_raw for j in jobs] == ["Long Beach, CA, USA", "Michigan, USA"]
+
+
+@pytest.mark.asyncio
+@respx.mock
 async def test_apple_keeps_earlier_pages_when_a_later_batch_is_rate_limited():
     now = datetime.now(UTC)
 
@@ -2670,3 +2862,346 @@ async def test_jobright_minisite_pages_by_offset_and_sets_company_per_job():
     assert "1+ years of design experience" in detail.description
     assert "Salary: $81000-$141700/yr" in detail.description
     assert len(route.calls) == 2
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize(
+    ("end_date", "expected"),
+    [("2026-12-20", "2026-12-20T23:59:59+00:00"), ("2026-12-20T15:30:00+00:00", "2026-12-20T15:30:00+00:00"), (None, None)],
+)
+async def test_workday_native_detail_reads_end_date_as_application_deadline(end_date, expected):
+    """Valeo's Workday detail carries `endDate` ("End Date: December 20, 2026"). A date-only value is
+    stored as the end of that day so it never displays as the evening before in US timezones."""
+    list_url = "https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/jobs"
+    respx.post(list_url).mock(return_value=httpx.Response(200, json={"total": 1, "jobPostings": [
+        {"title": "R", "externalPath": "/job/C/R_JR-1", "jobId": "JR-1", "postedOn": "Posted Today"}]}))
+    info = {"jobDescription": "d", "title": "R"}
+    if end_date:
+        info["endDate"] = end_date
+    respx.get("https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/job/C/R_JR-1").mock(
+        return_value=httpx.Response(200, json={"jobPostingInfo": info}))
+    company = CompanyConfig(key="tenant", company="Tenant", adapter="workday", config={
+        "workday_native": True, "list_url": list_url,
+        "public_base_url": "https://tenant.wd1.myworkdayjobs.com/en-US/site/"})
+    async with httpx.AsyncClient() as client:
+        adapter = WorkdayAdapter(company, client, CollectionConfig(max_retries=0))
+        detail = await adapter.fetch_detail((await adapter.fetch_summaries())[0])
+    got = detail.application_deadline.isoformat() if detail.application_deadline else None
+    assert got == expected
+    assert "jobDescription" not in (detail.extras or {})
+
+
+def _workday_facet_mock(list_url, families, *, fail_family=None):
+    """Workday list endpoint: with no applied facet it returns every job plus the facet list; with
+    `jobFamily: [id]` it returns only that family's jobs (as the real CXS endpoint does)."""
+    jobs = {
+        "fam-sys": [("Systems Role", "/job/A/Systems-Role_JR-1"), ("AV Sensing Role", "/job/A/AV_JR-2")],
+        "fam-mfg": [("Plant Role", "/job/B/Plant_JR-3")],
+    }
+
+    def respond(request):
+        body = json.loads(request.content)
+        applied = (body.get("appliedFacets") or {}).get("jobFamily")
+        if applied and applied[0] == fail_family:
+            return httpx.Response(500)
+        chosen = jobs[applied[0]] if applied else [j for js in jobs.values() for j in js]
+        page = chosen[body["offset"] : body["offset"] + body["limit"]]
+        return httpx.Response(200, json={
+            "total": len(chosen),
+            "facets": [{"facetParameter": "jobFamily", "values": [
+                {"id": "fam-sys", "descriptor": "Systems Engineering", "count": 2},
+                {"id": "fam-mfg", "descriptor": "Manufacturing", "count": 1}]}],
+            "jobPostings": [{"title": t, "externalPath": p, "jobId": p.rsplit("_", 1)[1], "postedOn": "Posted Today"} for t, p in page],
+        })
+
+    respx.post(list_url).mock(side_effect=respond)
+
+
+def _workday_dept_company(list_url, **extra):
+    return CompanyConfig(key="tenant", company="Tenant", adapter="workday", config={
+        "workday_native": True, "list_url": list_url, "page_size": 2,
+        "public_base_url": "https://tenant.wd1.myworkdayjobs.com/en-US/site/", **extra})
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_workday_department_facet_maps_each_job_to_its_family_and_is_opt_in():
+    list_url = "https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/jobs"
+    _workday_facet_mock(list_url, None)
+    async with httpx.AsyncClient() as client:
+        on = WorkdayAdapter(_workday_dept_company(list_url, department_facet="jobFamily"), client, CollectionConfig(max_retries=0))
+        jobs = await on.fetch_summaries()
+        off = WorkdayAdapter(_workday_dept_company(list_url), client, CollectionConfig(max_retries=0))
+        plain = await off.fetch_summaries()
+    assert {j.title: j.department for j in jobs} == {
+        "Systems Role": "Systems Engineering", "AV Sensing Role": "Systems Engineering", "Plant Role": "Manufacturing"}
+    assert all(j.department is None for j in plain)  # off unless configured
+
+
+@pytest.mark.asyncio
+@respx.mock
+@pytest.mark.parametrize("facet,fail", [("jobFamily", "fam-mfg"), ("noSuchFacet", None)])
+async def test_workday_department_facet_failure_never_fails_the_listing(facet, fail):
+    list_url = "https://tenant.wd1.myworkdayjobs.com/wday/cxs/tenant/site/jobs"
+    _workday_facet_mock(list_url, None, fail_family=fail)
+    async with httpx.AsyncClient() as client:
+        adapter = WorkdayAdapter(_workday_dept_company(list_url, department_facet=facet), client, CollectionConfig(max_retries=0))
+        jobs = await adapter.fetch_summaries()
+    assert len(jobs) == 3  # the listing itself is intact
+    assert all(j.department is None for j in jobs)  # a failed pass applies nothing, never a partial map
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_apple_pay_footer_goes_to_extras_not_description():
+    """Apple keeps the stated base-pay range in a "Pay & Benefits" posting footer, not in
+    `description`. It must land in extras["pay_text"] (read by salary_source_text) and leave the
+    description, hence content_hash, untouched."""
+    from job_hunter.extras import salary_source_text
+    from job_hunter.salary import evaluate_salary
+
+    pay = (
+        "<p>The base pay range for this role is between $150,400 and $277,600, and your base "
+        "pay will depend on your skills.</p>"
+    )
+    detail_data = {
+        "loaderData": {
+            "jobDetails": {
+                "jobsData": {
+                    "description": "Full description.",
+                    "postDateInGMT": "2026-07-17T16:51:18.167+00:00",
+                    "locations": [
+                        {"city": "Cupertino", "stateProvince": "California", "countryName": "United States"}
+                    ],
+                    "postingFooters": [
+                        {"localizations": {"en_US": [{"name": "Pay & Benefits", "content": pay}]}},
+                        {"localizations": {"en_US": [{"name": "EEO Statement", "content": "<p>EEO.</p>"}]}},
+                    ],
+                }
+            }
+        }
+    }
+    url = "https://jobs.apple.com/en-us/details/200694620-3749/hardware-system-validation-engineer"
+    respx.get(url).mock(return_value=httpx.Response(200, text=_hydration_html(detail_data)))
+    company = CompanyConfig(key="apple", company="Apple", adapter="apple", config={"list_url": "https://jobs.apple.com/en-us/search"})
+    summary = JobSummary(
+        source_key="apple", source_platform="apple", company="Apple", job_id="200694620-3749", title="X", url=url
+    )
+    async with httpx.AsyncClient() as client:
+        detail = await AppleAdapter(company, client, CollectionConfig(max_retries=0)).fetch_detail(summary)
+    assert detail.description == "Full description."
+    assert "150,400" in detail.extras["pay_text"]
+    assert "postingFooters" not in detail.extras
+    assert evaluate_salary(detail.description).min_value is None
+    decision = evaluate_salary(salary_source_text(detail.description, {"detail": detail.extras}))
+    assert (decision.min_value, decision.max_value) == (150400.0, 277600.0)
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_oracle_hcm_pay_range_from_by_id_flex_field():
+    """Opt-in `detail_by_id_url`: the finder=ById record carries a tenant's custom "Pay Range"
+    flex field; it is stored as extras pay_text (with `$`) and parses as a salary."""
+    by_id = {
+        "items": [
+            {
+                "Id": "42",
+                "ExternalDescriptionStr": "<p>Test the thing.</p>",
+                "ExternalPostedEndDate": "2026-12-01T17:00:00+00:00",
+                "requisitionFlexFields": [
+                    {"Prompt": "Relocation Eligible?", "Value": "No"},
+                    {"Prompt": "Pay Range", "Value": "100,000.00 - 150,000.00 USD ANNUAL"},
+                ],
+            }
+        ]
+    }
+    route = respx.get(url__regex=r"https://jobs\.example/detail.*finder=ById.*").mock(
+        return_value=httpx.Response(200, json=by_id)
+    )
+    company = CompanyConfig(
+        key="acme",
+        company="Acme",
+        adapter="oracle_hcm",
+        config={
+            "list_url": "https://jobs.example/reqs",
+            "detail_base_url": "https://jobs.example/old/",
+            "detail_by_id_url": "https://jobs.example/detail?finder=ById;Id=%22{id}%22",
+            "detail_description_path": ["ExternalDescriptionStr"],
+            "detail_deadline_path": "ExternalPostedEndDate",
+            "pay_flex_prompt": "Pay Range",
+            "public_url_template": "https://jobs.example/job/{id}",
+            "fields": {"id": "Id", "title": "Title", "url": "Id"},
+        },
+    )
+    summary = JobSummary(
+        source_key="acme",
+        source_platform="oracle_hcm",
+        company="Acme",
+        job_id="42",
+        title="Role",
+        url="https://jobs.example/job/42",
+        raw={"Id": "42", "Title": "Role"},
+    )
+    async with httpx.AsyncClient() as client:
+        detail = await OracleHcmAdapter(company, client, CollectionConfig(max_retries=0)).fetch_detail(summary)
+    assert route.called
+    assert detail.extras["pay_text"] == "$100,000.00 - $150,000.00 USD ANNUAL"
+    assert detail.application_deadline is not None
+    result = evaluate_salary(detail.extras["pay_text"])
+    assert (result.min_value, result.max_value) == (100000.0, 150000.0)
+
+
+def _rippling_company() -> CompanyConfig:
+    base = "https://api.example/board/acme/jobs"
+    return CompanyConfig(
+        key="acme_rippling",
+        company="Acme Quantum",
+        adapter="rippling",
+        config={
+            "list_url": base,
+            "detail_url_template": base + "/{id}",
+            "detail_description_path": ["description.role", "description.company"],
+            "fields": {
+                "id": "uuid",
+                "title": "name",
+                "url": "url",
+                "location": "workLocation.label",
+                "department": "department.label",
+            },
+        },
+    )
+
+
+@pytest.mark.asyncio
+@respx.mock
+async def test_rippling_merges_per_location_rows_and_reads_the_detail_record():
+    """Rippling's flat list repeats a job once per work location and has no date or
+    description; the per-job record carries `createdOn`, the split description, locations and
+    structured pay. Two rows for one uuid must become one summary with both locations."""
+    base = "https://api.example/board/acme/jobs"
+    row = {"uuid": "u1", "name": "Staff PM [665]", "url": "https://ats.example/acme/jobs/u1"}
+    respx.get(base).mock(
+        return_value=httpx.Response(
+            200,
+            json=[
+                {**row, "department": {"id": "R&D", "label": "R&D"}, "workLocation": {"label": "New Haven, CT"}},
+                {**row, "department": {"id": "R&D", "label": "R&D"}, "workLocation": {"label": "Boca Raton, FL"}},
+                {
+                    "uuid": "u2",
+                    "name": "Cryo Engineer",
+                    "url": "https://ats.example/acme/jobs/u2",
+                    "department": {"id": "R&D", "label": "R&D"},
+                    "workLocation": {"label": "Burnaby, Canada"},
+                },
+            ],
+        )
+    )
+    respx.get(base + "/u1").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "uuid": "u1",
+                "name": "Staff PM [665]",
+                "description": {"role": "<p>Lead the QPU roadmap.</p>", "company": "<p>About Acme.</p>"},
+                "workLocations": ["Hybrid (New Haven, CT, US)"],
+                "department": {"name": "Product Management", "base_department": "R&D"},
+                "employmentType": {"label": "SALARIED_FT", "id": "Salaried, full-time"},
+                "createdOn": "2026-11-20T08:22:56.716000-08:00",
+                "payRangeDetails": [
+                    {"location": "New Haven, CT", "currency": "USD", "frequency": "YEAR", "rangeStart": 140000.0, "rangeEnd": 170000.0}
+                ],
+                "board": {"legalNotice": "x" * 5000},
+                "activeJobApplication": {"basicQuestions": []},
+            },
+        )
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = RipplingAdapter(_rippling_company(), client, CollectionConfig(max_retries=0))
+        jobs = await adapter.fetch_summaries()
+        assert [job.job_id for job in jobs] == ["u1", "u2"]
+        assert jobs[0].location_raw == "New Haven, CT; Boca Raton, FL"
+        assert jobs[0].url == "https://ats.example/acme/jobs/u1"
+        assert jobs[0].posted_at is None  # the list has no date; only the detail does
+        detail = await adapter.fetch_detail(jobs[0])
+    assert detail.description.index("QPU roadmap") < detail.description.index("About Acme")
+    assert detail.posted_at is not None and detail.posted_at.year == 2026 and detail.posted_at.day == 20
+    assert detail.department == "Product Management"
+    assert detail.extras["employmentType"]["id"] == "Salaried, full-time"
+    assert detail.location_raw == "Hybrid (New Haven, CT, US); New Haven, CT; Boca Raton, FL"
+    assert detail.extras["pay_text"] == "Pay range: $140,000 - $170,000 a year."
+    assert "board" not in detail.extras and "activeJobApplication" not in detail.extras
+    evidence = evaluate_salary(detail.extras["pay_text"])
+    assert (evidence.min_value, evidence.max_value) == (140000, 170000)
+
+
+@pytest.mark.parametrize(
+    ("ranges", "expected"),
+    [
+        ([], None),
+        ([{"currency": "USD", "frequency": "HOUR", "rangeStart": 30, "rangeEnd": 40}], None),
+        ([{"currency": "CAD", "frequency": "YEAR", "rangeStart": 100000, "rangeEnd": 120000}], None),
+        ([{"currency": "USD", "frequency": "YEAR", "rangeStart": 120000, "rangeEnd": 100000}], None),
+        ([{"currency": "USD", "frequency": "YEAR", "rangeStart": None, "rangeEnd": 100000}], None),
+        (
+            [
+                {"location": "A", "currency": "USD", "frequency": "YEAR", "rangeStart": 100000, "rangeEnd": 120000},
+                {"location": "B", "currency": "USD", "frequency": "YEAR", "rangeStart": 90000, "rangeEnd": 110000},
+            ],
+            "Pay range across locations: $90,000 - $120,000 a year (A: $100,000 - $120,000; B: $90,000 - $110,000).",
+        ),
+    ],
+)
+def test_rippling_pay_text_only_uses_yearly_usd_pairs(ranges, expected):
+    assert pay_text_from_pay_ranges({"payRangeDetails": ranges}) == expected
+
+
+@respx.mock
+@pytest.mark.asyncio
+async def test_icims_attract_pay_paths_keep_tag_pay_as_pay_text():
+    def job(slug, low, high):
+        data = {
+            "slug": slug,
+            "title": "Test Engineer",
+            "description": "<p>Validate vehicles.</p>",
+            "tags6": [low] if low else [],
+            "tags7": [high] if high else [],
+        }
+        return {"data": data}
+
+    respx.get("https://careers.example.com/api/jobs").mock(
+        return_value=httpx.Response(
+            200,
+            json={
+                "totalCount": 2,
+                "jobs": [
+                    job("1", "USD $84,800.00/Yr.", "USD $127,200.00/Yr."),
+                    job("2", "USD $20.00/Hr.", None),
+                ],
+            },
+        )
+    )
+    company = CompanyConfig(
+        key="example",
+        company="Example",
+        adapter="icims_attract",
+        config={
+            "paginate": True,
+            "list_url": "https://careers.example.com/api/jobs",
+            "items_path": "jobs",
+            "total_path": "totalCount",
+            "listing_description_path": "data.description",
+            "pay_paths": ["data.tags6.0", "data.tags7.0"],
+            "fields": {"id": "data.slug", "title": "data.title", "url": "data.slug"},
+        },
+    )
+    async with httpx.AsyncClient() as client:
+        adapter = adapters_pkg.ADAPTERS["icims_attract"](company, client, CollectionConfig())
+        with_range, single = await adapter.fetch_summaries()
+        detail = await adapter.fetch_detail(with_range)
+        single_detail = await adapter.fetch_detail(single)
+
+    assert detail.description == "<p>Validate vehicles.</p>"
+    salary = evaluate_salary(detail.extras["pay_text"])
+    assert (salary.min_value, salary.max_value) == (84800, 127200)
+    assert single_detail.extras is None  # one figure is not a range

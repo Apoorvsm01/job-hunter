@@ -108,7 +108,7 @@ ranked `SearchResult` JSON.
   `greenhouse.py`, `oracle_hcm.py`, `phenom.py`, `successfactors_rmk.py`, `html_paginated.py`,
   `html_multi_index.py`, `discovered_api.py`, `stealth_html.py`, `adp_recruiting.py`, `apple.py`,
   `eightfold.py`, `successfactors_rmk_v2.py`, `bosch.py`, `zf.py`, `csod.py`, `icims_attract.py`,
-  `dayforce.py`, `smartrecruiters.py`, `paycom.py`, `paylocity.py`, `ultipro.py`, `brose.py`,
+  `dayforce.py`, `smartrecruiters.py`, `paycom.py`, `paylocity.py`, `ultipro.py`, `brose.py`, `rippling.py`,
   `ycombinator.py`, `jobright_minisite.py`), registered in
   `adapters/__init__.py`'s `ADAPTERS` dict, selected via `companies.yaml`'s `adapter` key. All
   inherit `JobAdapter` (`adapters/base.py`): retry-with-backoff `request()` (429/500/502/503/504 +
@@ -135,6 +135,17 @@ ranked `SearchResult` JSON.
   (`stealth_html`'s `AsyncStealthySession`) to discover the real DOM/links, then hardcode as static
   config — browser as a one-time discovery tool, not a runtime dependency (`docs/SPEC.md` §5.20).
 
+  Rippling ATS boards (`ats.rippling.com/<slug>/jobs`, D-Wave) are a Next.js skin over a public flat list
+  at `api.rippling.com/platform/api/ats/v1/board/<slug>/jobs` that repeats a job once per location (47
+  rows = 37 jobs), plus a per-job record with the date, description and pay; the paged v2 API duplicates
+  rows across pages, so don't page it. Reusable lesson: after onboarding, compare unique `job_id` count
+  to row count, and audit `us_eligible=0` location strings for real U.S. places (that is how the
+  `)`/`;` state-boundary gap in `location.py` was found).
+
+  `CERTIFICATE_VERIFY_FAILED` on a site that opens in a browser usually means the server omits its
+  intermediate certificate (Harman): set `extra_ca_file` to that PEM (`base.source_client`), never
+  turn verification off.
+
   Other lessons: a static frontend Bearer token embedded in plain HTML (not from a login endpoint)
   is safe to reuse, same category as Ashby's public key (`bosch.py`). When one CSS class holds
   several different fields' values, match by an adjacent label's text, not `:nth-of-type`
@@ -157,6 +168,12 @@ ranked `SearchResult` JSON.
   early-pagination-stop from falsely closing jobs it simply stopped looking for. See
   `docs/SPEC.md` §12.
 
+  **A run that skips a detail fetch must reach the same answer as the run that made it.** Anything only the
+  detail page states (date, employment type, the location used for eligibility, arrangement) must be carried
+  forward: `extras["from_detail"]` holds `{field: [listing value, detail value]}` and is reused while the
+  listing value is unchanged. Without this, later runs erased dates (so old jobs passed the recency filter).
+  A new `JobDetail` field needs the same treatment.
+
   On any listing failure (`RateLimitError` from a terminal 429/WAF, a timeout, or another
   exception) it keeps `adapter.kept` and records a `warning` `SourceHealth` with `failure_kind`
   (`rate_limited`/`timeout`), `http_status`, `retry_after_seconds` — no `mark_missing`, count
@@ -165,7 +182,7 @@ ranked `SearchResult` JSON.
 
 - **`location.py`** — `evaluate_location` → `LocationDecision` (`us_eligible`, `confidence`,
   `evidence`). Precedence: structured country/state fields → "remote in the U.S." phrasing → U.S.
-  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list → bare
+  state name/abbrev → explicit "United States" text → a short allowlist of state-less U.S. metro phrases ("San Francisco Bay Area"; add here, never bare city names that exist abroad) → recognized non-U.S. country/city list (a whole "City, Region, CC" entry such as "Toronto, ON, CA" or "Barcelona, CT, ES" never counts as a state) → bare
   "remote" with no U.S. evidence rejected as low-confidence. This ordering prevents ambiguous
   multi-location/remote postings from being mis-included/excluded — read the comments before
   reordering.
@@ -181,7 +198,9 @@ ranked `SearchResult` JSON.
   positive pattern). Defaults to `unmentioned` — never guess.
 
 - **`salary.py`** — `evaluate_salary`, same evidence-based never-a-filter pattern, for
-  `Job.salary_min`/`salary_max`/`salary_currency` + `salary_evidence`. One regex: a real two-number
+  `Job.salary_min`/`salary_max`/`salary_currency` + `salary_evidence` (+ `salary_tiers`, migration v8: ranges within 300
+  chars of the first, same hourly/annual kind, are grouped, so min/max span them all and each tier keeps its Level/region
+  wording; the radar dropdown lists them). One regex: a real two-number
   range (`$X` then `-`/`–`/`—`/`to` then a second number, `$` optional on the second). Validated
   against live GM/Honda/Ford/Torc postings plus the full stored pool (~9,500/~30,000 matched, no
   false positive beyond the pattern below). Never matches a bare single dollar figure (Ford's
@@ -190,7 +209,14 @@ ranked `SearchResult` JSON.
   before matching (Torc's Greenhouse postings render `—` as literal `&mdash;` inside a separator
   `<span>`). `storage.py`'s `reevaluate_salary()`/`reevaluate_sponsorship()` (also CLI commands)
   backfill stored jobs from existing description, no network — needed since `upsert_job` only sets
-  these on fresh collection.
+  these on fresh collection. Also matches `between $X and $Y` ("and" counts only right after
+  "between", `$` on both sides). **Pay text outside the description:** `extras.salary_source_text(description,
+  extras)` is what both the collector and `reevaluate_salary()` feed to `evaluate_salary` — the description plus
+  `extras["detail"]["pay_text"]` when an adapter stored one. Apple keeps its range in the `postingFooters`
+  "Pay & Benefits" entry, not `description` (only ~66 of ~5,600 stored Apple jobs had a `$` before this), so
+  `apple.py` puts it in `pay_text` and drops the other footers; extras (not the description) so `content_hash` is
+  unchanged and no job is re-reviewed. Existing Apple jobs need `search --companies apple --refresh-details`
+  then `reevaluate-salary` to gain a salary. Another site with pay outside its description: set `pay_text`.
 
 - **`prefilter.py`** — `passes_prefilter`'s positive-term gate matches only `job.title` +
   `job.department`, never free-text `description`. Deliberate fix: description-wide matching let
@@ -285,6 +311,89 @@ ranked `SearchResult` JSON.
   button, themed heading/chips); it listens for `jobhunter:offer-mode` and the goldens are unaffected.
   Under `forest-dawn` the sky follows progress: `applications.js` sets `--mf-rise` (0.1 with no stage row, else furthest of saved/applied/interviewing/offer / 4) and the CSS lifts the sun and fades a `.mf-dusk` overlay.
 
+- **`src/job_hunter/dream.py`** — display-only "Dream" tag + filter chip on the radar, configured by `settings.radar.dream`
+  (`DreamConfig`: `companies`, `title_terms`, `min_salary_usd`; any one rule matching tags the job, all empty = feature off).
+  `evaluate_dream` returns a `DreamDecision` with the reasons (shown as the badge's tooltip). Title terms match whole words
+  only; salary uses the top of a USD range, and a missing salary never disqualifies. Never a filter or score input. The CSS,
+  chip and filter JS are injected by `render_radar._apply_dream_assets` only when configured, so the default page stays
+  byte-identical (golden). Companies match the employer name/source key exactly, plus the
+  `corporate_fare<Employer>place` label Google's pages carry in the scraped description (Google/YouTube/DeepMind),
+  so `Google DeepMind` matches only DeepMind postings under the `google` source.
+
+- **Application deadline** (`Job.application_deadline`, `jobs.application_deadline`, migration v6) — the posting's
+  "apply before" instant, display-only (never a filter, never in `content_hash`, so a moved deadline forces no
+  re-review). Opt-in per source via `detail_deadline_path` on `ConfigurableJsonAdapter`/`oracle_hcm` (Ford:
+  `ExternalPostedEndDate`; the listing's `PostingEndDate` is always null — only the per-job detail call has it, midnight
+  UTC, so Ford's "01/30/2027 7:00 PM" is 01/31 00:00Z). Only a fresh detail fetch sets it: the collector keeps the stored
+  value when no detail is refetched, so existing jobs need `search --companies <key> --refresh-details` to gain one. The
+  radar shows an "Apply by <date>" tag (viewer's timezone; "closing soon" within `radar.deadline_soon_days`, struck
+  through once passed) plus "Has deadline"/"Closing soon" chips, injected by `render_radar._inject_assets` only when some
+  job has a deadline so deadline-free pages stay byte-identical.
+
+- **`src/job_hunter/extras.py`** (`jobs.extras`, migration v7) — everything an adapter's typed fields don't keep, so a
+  later "we should have stored X" is a local read, not a re-fetch of every detail. `{"listing": ..., "detail": ...}` JSON,
+  empties and the description fields dropped, strings over 2000 chars dropped (key listed in `_omitted_long`), total capped
+  ~20KB. The listing item is recaptured every run (`collector._job_extras`); the detail part only when a detail is fetched
+  (the stored one is kept otherwise). Detail capture is in `ConfigurableJsonAdapter.fetch_detail` (Oracle/Ford, Greenhouse,
+  Lever, Ashby, SmartRecruiters, iCIMS ... inherit it), Workday native, and every adapter that builds its own `JobDetail`:
+  eightfold/apple/ultipro (the record minus its description), bosch (the job ad minus its section texts), csod/brose/phenom/
+  `html_paginated` and its subclasses zf/html_multi_index/stealth_html (the page's JSON-LD minus its text), paycom (record
+  plus its parsed `googleJobJson`), successfactors_rmk_v2 (the other label->value tokens), paylocity (every other labelled
+  section). Nothing to capture beyond the listing item (which the collector always keeps): dayforce and adp_recruiting.
+  A **new adapter that builds its own `JobDetail` must pass `extras=compact_extras(payload, skip_keys=(description keys))`**
+  (`tests/test_adapter_extras.py` is the pattern). Never in
+  archives (`Job.extras` is `exclude=True`), never a filter, never in `content_hash`. Existing jobs have none until their
+  detail is refetched once (`search --companies X --refresh-details`).
+- **Field mappings and their health check** (`docs/SPEC.md` §3.5) — Ford's `department` is the detail call's `Category`
+  (`detail_department_path`; the listing has none), and its deadline is `ExternalPostedEndDate`. A company's
+  `expect_detail_fields: {department: 0.5}` makes `health.detect_field_coverage` raise a `warning` when freshly fetched
+  details stop carrying a field (min sample 10), so an upstream rename can't silently blank a mapped field. A detail-only
+  field is kept from the stored row on runs that skip the detail fetch (`collector.py` falls back to `prior[...]`).
+- **Source field audit** (`docs/SPEC.md` §3.5): Caterpillar/Valeo carry a Workday `endDate` (read), Nvidia states its
+  level in pay text ("USD for Level 4"; a rule needs your threshold), Stellantis exposes nothing beyond the description
+  (its ADP listing item is now kept in `extras`), and Workday's `jobFamily` facets are the only department source for
+  Workday sites (not built).
+- **Workday department facet** — `department_facet: jobFamily` (opt-in, **GM only**) makes `WorkdayAdapter` query each family
+  facet once and set `department` by `externalPath`; `expect_listing_fields` warns if it stops filling. Measured before
+  enabling (GM +18/-0; Nvidia +25/-16 because of a family named "Program Manager"; Caterpillar/Valeo nothing), so don't
+  switch it on elsewhere without re-running that measurement. `prefilter.gate_text_for` joins title and department with
+  `" | "`: a plain space let a term straddle the boundary ("...Air Systems" + "Engineering" matched "systems engineering").
+- **Dream levels** (`radar.dream.levels`, `{source_key: [LevelRule]}`) — per-source minimum job level for the Dream tag, read
+  from posting text by a one-capture-group regex; a source can have several schemes, and a rule may carry
+  `min_salary_usd` (level counts only when the job's top USD salary reaches it). Ford: LL4+ (`fordcareers.co/LL(\d+)`,
+  ~20% of postings) and GSR 8+ with pay >= $160K (`salary grade (\d+)`, ~60% of postings). The top of a stated range counts.
+  Ford's listing `ManagerLevel`/`JobFamily` are null for every job. Checked and *not* rule-able: Valeo, PACCAR (no stated
+  level in text or payload), Woven (none). Candidates when thresholds are chosen: Honda `Career Level: N` (36 of 430 jobs,
+  corporate roles) and GM `This Level N role` (~13 of 855). Workday-native adapters (GM, Valeo) also read `endDate` as the
+  application deadline (date-only -> end of that day UTC), and Phenom (Honda)/`html_paginated` (PACCAR) keep their
+  JSON-LD in `extras`.
+
+- **Review prompt** (`src/job_hunter/review_prompt.py`, `scripts/review_with_lm_studio.py`, skill `job-reviewer` 1.4.0) — the
+  local model answers `domain_fit` (core/adjacent/off, judged by *technology area*, not job function), `seniority_fit`,
+  `blockers`, then `matches`/`gaps`/`score`/`recommended`, in that order (judgments before the number). `apply_caps` then clamps
+  the score deterministically (off 49, adjacent 74, any blocker 69; seniority is recorded but sets no ceiling) and writes every clamp into `gaps`
+  with the model's own number. The system prompt carries a profile-derived domain definition and a `CANDIDATE HISTORY` block
+  (applied/interviewed/offer/saved roles and roles tagged irrelevant, built once per run so the prefix is identical for every
+  job; context only, never evidence of skills). Descriptions are sent boilerplate-stripped and head+tail trimmed to ~6,000
+  chars (stored text and `content_hash` untouched). New columns `assessments.domain_fit/seniority_fit/blockers` (migration v9);
+  older assessments have none and stay valid. Existing scores are never re-run by a prompt change (cache keys on `content_hash`).
+- **Fit tier and pay tag** (`src/job_hunter/fit.py`, `settings.radar.fit`, off by default) — display-only "Top pick" / "Likely fit"
+  tags + chips and a separate pay tag (top of a stated USD annual range vs `pay_floor_usd`), computed at render time from the
+  score and, when present, the judgments above. Pay is kept apart from fit on purpose: a role you would take but whose pay is
+  below the floor stays a Top pick with a struck-through pay tag. Never hides anything. Assets are injected conditionally like
+  Dream; live pages filter through `radar_live_core.js` facts (the static template's JS anchors do not exist there).
+  Calibration lesson (gold set = your interviews/applications): `strong_relevance_terms` evidence and title similarity to acted-on
+  jobs *lowered* recall (12/24 vs 16/24 at score>=75) and removed none of the irrelevant jobs, so neither is a gate or a tier input.
+- **Model bake-off** (`scripts/bakeoff_models.py`, `scripts/build_golden_jobs.py`, `docs/bakeoff/`) — compares local LM Studio models and
+  thinking modes (`off` = `reasoning_effort: "none"`, the only switch that works; `/no_think` does nothing) on a golden set built from your
+  own applications and labels (positives = acted on, negatives = tagged irrelevant), through the real review prompt. A run that cannot
+  finish inside its time budget is **did-not-finish**: listed apart, no quality numbers, off the table. `--publish` appends aggregates only
+  (hardware, prompt commit, golden id; never a company, title or job key) to `docs/bakeoff/results.csv` + `RESULTS.md`; per-job output
+  stays in git-ignored `data/golden/`. `tests/test_bakeoff_models.py` fails if a golden title or key leaks into `docs/bakeoff/`. Compare
+  a new model by running it together with the current default on the same golden set and prompt, never against rows whose `golden_id`
+  or `prompt_commit` differ. See `docs/bakeoff/README.md`. The review reads `reasoning: off|low|default` from `config/lm_studio.yaml`
+  (sent as `reasoning_effort`; a bare YAML `off` parses to `False` and is handled) and retries a malformed answer once.
+- **`cleanup` keeps jobs you acted on** — `find_stale_closed_jobs` skips any job with an `applications` row or a `job_feedback` label.
 - **`scripts/refilter_archive.py`** — answers "what would this already-collected archive's
   candidates look like under the *current* profile," no network. Rebuilds `candidates` from
   SQLite's current `status='active' AND us_eligible=1` pool, scoped to the archive's own
@@ -440,7 +549,7 @@ ranked `SearchResult` JSON.
   is treated as unassessed again. Lets `job-hunter`'s per-job sub-agent review skip already-scored
   jobs at zero token cost.
 
-  No table ever deletes rows automatically — 230MB after 9 days, 98.5% `jobs.description`, closed
+  `find_stale_closed_jobs` (used by both the cleanup dry run and delete) never selects a job that has an `applications` row or a `job_feedback` label, so the posting text you acted on survives for later calibration (`applications` keeps only a thin snapshot, no description). No table ever deletes rows automatically — 230MB after 9 days, 98.5% `jobs.description`, closed
   rows kept forever. `job-hunter cleanup` (`cleanup.py`, opt-in, dry-run by default,
   `docs/retention-cleanup-plan.md`) is the answer, reusing `last_seen_at` as a free "days since
   closed" clock (`mark_missing()` never touches it on close — it already means "last confirmed

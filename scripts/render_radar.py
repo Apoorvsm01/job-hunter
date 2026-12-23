@@ -55,8 +55,8 @@ import argparse
 import html
 import json
 import re
-from dataclasses import dataclass, field
-from datetime import datetime
+from dataclasses import dataclass, field, replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -64,7 +64,9 @@ from job_hunter.active_pool import source_jobs as _pool_source_jobs
 from job_hunter.active_pool import stopped_early as _stopped_early
 from job_hunter.active_pool import wants_fallback as _wants_fallback
 from job_hunter.atomic import atomic_write_text
-from job_hunter.config import CandidateProfile, load_profile, load_settings
+from job_hunter.config import CandidateProfile, DreamConfig, FitConfig, load_profile, load_settings
+from job_hunter.dream import DreamDecision, evaluate_dream
+from job_hunter.fit import FitDecision, evaluate_fit
 from job_hunter.rootutil import add_project_argument, chdir_to_project_root, nonneg_int
 from job_hunter.search_archive import resolve_search_path
 from job_hunter.storage import Storage
@@ -188,7 +190,187 @@ def _arrangement_tag(arrangement: str | None) -> str:
     # "unmentioned" — onsite is the unremarkable default and unknown says nothing.
 
 
-def _filter_data_attrs(*, sponsorship: str | None, arrangement: str | None, is_new: bool, is_long_standing: bool) -> str:
+def _dream_tag(decision: DreamDecision | None) -> str:
+    """Display-only "Dream" badge (see `dream.py`); the title attribute carries *why* it matched.
+    Empty when the feature is off (decision is None) or the job doesn't qualify."""
+    if decision is None or decision.tier is None:
+        return ""
+    cls, label = ("tag-dream", "&#9733; Dream") if decision.is_dream else ("tag-dream-ish", "&#9734; Dream-ish")
+    return f'<span class="tag {cls}" title="{_attr("; ".join(decision.reasons))}">{label}</span>'
+
+
+# Dream-only template additions, applied by `_apply_dream_assets` only when settings.radar.dream is
+# configured, so a default page stays byte-identical to the pre-dream golden.
+_DREAM_ANCHORS = {
+    "css": '  .tag-long-standing { background: var(--line); color: var(--muted); }\n',
+    "chip": '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="long-standing">Long-standing</button>\n',
+    "js": "        if (v === 'long-standing') return row.dataset.longStanding === '1';\n",
+}
+_DREAM_ADDITIONS = {
+    "css": (
+        "  .tag-dream { background: var(--status-warning-soft); color: var(--status-warning);"
+        " border: 1px solid currentColor; cursor: help; }\n"
+        "  .tag-dream-ish { background: transparent; color: var(--muted);"
+        " border: 1px dashed currentColor; cursor: help; }\n"
+    ),
+    "chip": (
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="dream"'
+        ' title="Titles, companies or pay you marked as dream in settings.yaml">&#9733; Dream</button>\n'
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="dream-ish"'
+        ' title="Only a weaker title term matched (e.g. senior)">&#9734; Dream-ish</button>\n'
+    ),
+    "js": (
+        "        if (v === 'dream') return row.dataset.dream === '1';\n"
+        "        if (v === 'dream-ish') return row.dataset.dreamIsh === '1';\n"
+    ),
+}
+
+
+def _inject_assets(html: str, feature: str, additions: dict[str, str]) -> str:
+    for name, addition in additions.items():
+        anchor = _DREAM_ANCHORS[name]
+        if html.count(anchor) != 1:  # fail loudly if a template edit breaks a conditional filter
+            raise ValueError(f"radar template no longer contains the {feature} {name} anchor")
+        html = html.replace(anchor, anchor + addition)
+    return html
+
+
+def _apply_dream_assets(html: str, *, live: bool = False) -> str:
+    # Live pages filter through radar_live_core.js (row facts), not the static template's JS.
+    additions = {k: v for k, v in _DREAM_ADDITIONS.items() if not (live and k == "js")}
+    return _inject_assets(html, "dream", additions)
+
+
+def _fit_tags(decision: FitDecision | None) -> str:
+    """Display-only fit tier + pay indicator (`fit.py`); the title attribute says why."""
+    if decision is None:
+        return ""
+    out = ""
+    if decision.tier == "top":
+        out += f'<span class="tag tag-fit-top" title="{_attr("; ".join(decision.reasons))}">&#9650; Top pick</span>'
+    elif decision.tier == "likely":
+        out += f'<span class="tag tag-fit-likely" title="{_attr("; ".join(decision.reasons))}">Likely fit</span>'
+    if decision.pay and decision.pay_top:
+        label = f"${decision.pay_top // 1000}K"
+        hint = "top of the stated range meets your pay floor" if decision.pay == "ok" else "top of the stated range is below your pay floor"
+        out += f'<span class="tag tag-pay-{decision.pay}" title="{hint}">{label}</span>'
+    return out
+
+
+# Fit-tier + pay additions, applied by `_apply_fit_assets` only when settings.radar.fit is enabled.
+_FIT_ADDITIONS = {
+    "css": (
+        "  .tag-fit-top { background: var(--status-good-soft, var(--line)); color: var(--status-good, var(--ink));"
+        " border: 1px solid currentColor; cursor: help; }\n"
+        "  .tag-fit-likely { background: transparent; color: var(--ink); border: 1px solid var(--muted); cursor: help; }\n"
+        "  .tag-pay-ok { background: var(--line); color: var(--status-good, var(--ink)); cursor: help; }\n"
+        "  .tag-pay-low { background: var(--line); color: var(--muted); text-decoration: line-through; cursor: help; }\n"
+    ),
+    "chip": (
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="fit-top"'
+        ' title="Reviewed score and judgments say core domain, matching level, no unmet requirement">&#9650; Top picks</button>\n'
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="fit-likely"'
+        ' title="Top picks plus other jobs worth a look">Likely fit+</button>\n'
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="pay-ok"'
+        ' title="Top of the stated pay range meets your pay floor">Pay ok</button>\n'
+    ),
+    "js": (
+        "        if (v === 'fit-top') return row.dataset.fitTop === '1';\n"
+        "        if (v === 'fit-likely') return row.dataset.fitLikely === '1';\n"
+        "        if (v === 'pay-ok') return row.dataset.pay === 'ok';\n"
+    ),
+}
+
+
+def _apply_fit_assets(html: str, *, live: bool = False, show_pay: bool = True) -> str:
+    additions = {k: v for k, v in _FIT_ADDITIONS.items() if not (live and k == "js")}
+    if not show_pay:
+        # no pay tag is emitted, so drop its chip (the chip is the last button of the group)
+        additions["chip"] = "".join(
+            line for line in additions["chip"].splitlines(keepends=True) if "pay-ok" not in line
+        )
+    return _inject_assets(html, "fit", additions)
+
+
+# "Apply by" deadline tag + chips, injected only when at least one job states a deadline.
+_DEADLINE_ADDITIONS = {
+    "css": (
+        "  .tag-deadline { background: var(--line); color: var(--ink); border: 1px solid var(--muted); cursor: help; }\n"
+        "  .tag-deadline-soon { background: var(--danger-soft); color: var(--danger); border-color: currentColor; }\n"
+        "  .tag-deadline-passed { color: var(--muted); border-style: dashed; text-decoration: line-through; }\n"
+    ),
+    "chip": (
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="deadline"'
+        ' title="Postings that state an apply-before date">&#9200; Has deadline</button>\n'
+        '      <button type="button" class="filter-chip" data-filter-group="tag" data-filter-value="closing-soon"'
+        ' title="Apply-before date is coming up soon">&#9200; Closing soon</button>\n'
+    ),
+    "js": (
+        "        if (v === 'deadline') return row.dataset.deadline === '1';\n"
+        "        if (v === 'closing-soon') return row.dataset.closingSoon === '1';\n"
+    ),
+}
+
+
+def _deadline_info(value: Any, *, now: datetime, soon_days: int) -> dict[str, Any] | None:
+    """Display facts for a posting's apply-before instant (ISO string or datetime), in the zone
+    `now` carries. None when the job states no (parseable) deadline."""
+    if not value:
+        return None
+    try:
+        deadline = value if isinstance(value, datetime) else datetime.fromisoformat(str(value))
+    except ValueError:
+        return None
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=UTC)
+    local = deadline.astimezone(now.tzinfo)
+    days_left = (local.date() - now.date()).days
+    return {
+        "label": f"{local:%b} {local.day}",
+        "title": f"Apply before {local:%m/%d/%Y %I:%M %p}",
+        "days_left": days_left,
+        "passed": local <= now,
+        "soon": local > now and days_left <= soon_days,
+    }
+
+
+def _deadline_tag(info: dict[str, Any] | None) -> str:
+    if info is None:
+        return ""
+    if info["passed"]:
+        return f'<span class="tag tag-deadline tag-deadline-passed" title="{_attr(info["title"])}">Deadline {_e(info["label"])}</span>'
+    left = f" &middot; {info['days_left']}d left" if info["soon"] else ""
+    cls = "tag-deadline tag-deadline-soon" if info["soon"] else "tag-deadline"
+    return f'<span class="tag {cls}" title="{_attr(info["title"])}">&#9200; Apply by {_e(info["label"])}{left}</span>'
+
+
+def _fit_decision(
+    job: dict[str, Any], assessment: dict[str, Any] | None, fit: FitConfig | None, dream: DreamDecision | None
+) -> FitDecision | None:
+    """None when the feature is off, so no fit/pay attribute or tag is emitted."""
+    if fit is None or not fit.enabled:
+        return None
+    # Pay alone is not a reason to lower the Top-pick bar: it tags over half the radar, and pay is
+    # shown separately. Company, title and level reasons are.
+    wanted = bool(
+        dream is not None and dream.is_dream and any(not r.startswith("salary") for r in dream.reasons)
+    )
+    decision = evaluate_fit(job, assessment, fit, is_dream=wanted)
+    if not fit.show_pay:
+        decision = replace(decision, pay=None, pay_top=None)
+    return decision
+
+
+def _dream_decision(job: dict[str, Any], dream: DreamConfig | None) -> DreamDecision | None:
+    """None (not "not dream") when the feature is off, so no dream attribute/tag is emitted."""
+    return evaluate_dream(job, dream) if dream is not None and dream.enabled else None
+
+
+def _filter_data_attrs(
+    *, sponsorship: str | None, arrangement: str | None, is_new: bool, is_long_standing: bool,
+    dream: DreamDecision | None = None, deadline: dict[str, Any] | None = None,
+    fit: FitDecision | None = None,
+) -> str:
     """data-* attributes the client-side filter toolbar reads directly off each row — kept as
     their own explicit attributes rather than having the toolbar's JS re-derive them from
     which `.tag-*` spans happen to be present, so a future tag-rendering change can't
@@ -197,13 +379,38 @@ def _filter_data_attrs(*, sponsorship: str | None, arrangement: str | None, is_n
     duplicating them into attributes, which would otherwise sit earlier in the markup than the
     visible text and confuse any lookup-by-title-text (a real bug caught by this project's own
     tests, which locate a row by searching for its title)."""
+    dream_attr = (
+        f' data-dream="{1 if dream.is_dream else 0}" data-dream-ish="{1 if dream.is_weak else 0}"'
+        if dream is not None else ""
+    )
+    fit_attr = (
+        f' data-fit-top="{1 if fit.tier == "top" else 0}" data-fit-likely="{1 if fit.tier else 0}"'
+        f' data-pay="{fit.pay or ""}"'
+        if fit is not None else ""
+    )
     return (
         f'data-sponsorship="{_attr(sponsorship or "")}" data-arrangement="{_attr(arrangement or "")}" '
-        f'data-new="{1 if is_new else 0}" data-long-standing="{1 if is_long_standing else 0}"'
+        f'data-new="{1 if is_new else 0}" data-long-standing="{1 if is_long_standing else 0}"' + dream_attr + fit_attr
+        + (' data-deadline="1"' if deadline and not deadline["passed"] else "")
+        + (' data-closing-soon="1"' if deadline and deadline["soon"] else "")
     )
 
 
-def _job_meta_html(location: str | None, salary_evidence: str | None) -> str:
+def _tier_lines(tiers: list[dict[str, Any]] | None) -> list[str]:
+    return [str(t.get("text") or "").strip() for t in (tiers or []) if t.get("text")]
+
+
+def _pay_tiers_note(tiers: list[dict[str, Any]] | None) -> str:
+    """The expanded dropdown's "Pay ranges" list for a multi-range posting (one line per Level/
+    region range, in the posting's own wording). Empty for a single-range or no-pay posting."""
+    lines = _tier_lines(tiers)
+    if len(lines) < 2:
+        return ""
+    items = "".join(f"<br>&bull; {_e(line)}" for line in lines)
+    return f'<p class="sponsor-note pay-tiers">Pay ranges (summary shows lowest to highest):{items}</p>'
+
+
+def _job_meta_html(location: str | None, salary_evidence: str | None, salary_tiers: list[dict[str, Any]] | None = None) -> str:
     """Location and salary, shown directly in the always-visible summary row rather
     than only inside the click-to-expand detail — a report reader shouldn't have to
     open every single row just to see where a job is or what it pays. `·`-joined onto
@@ -218,8 +425,19 @@ def _job_meta_html(location: str | None, salary_evidence: str | None) -> str:
     if location:
         parts.append(f'<span class="job-location">{_e(location)}</span>')
     if salary_evidence:
-        parts.append(f'<span class="job-salary">{_e(salary_evidence)}</span>')
+        lines = _tier_lines(salary_tiers)
+        hint = f' title="{_attr(" | ".join(lines))}"' if len(lines) > 1 else ""
+        parts.append(f'<span class="job-salary"{hint}>{_e(salary_evidence)}</span>')
     return " · ".join(parts)
+
+
+def _static_row_attrs(score: int | None, posted_at: str | None) -> str:
+    """Score + posted day for the static page's Min score / Posted filters (live rows get these
+    from `_live_row_attrs`). Company is read from the visible `.job-company` text."""
+    posted = (posted_at or "")[:10]
+    if not _ISO_DAY.fullmatch(posted):
+        posted = ""
+    return f' data-score="{"" if score is None else score}" data-posted="{posted}"'
 
 
 def _live_row_attrs(
@@ -325,7 +543,7 @@ def _row_html(
     # placement reintroduces the original bug: a variable-width column only misaligns
     # whatever comes *after* it, and nothing variable-width sits before .job any more.
     new_badge = '<span class="tag tag-new">New</span>' if row["new"] else ""
-    other_tags = ""
+    other_tags = _dream_tag(row.get("dream")) + _fit_tags(row.get("fit")) + _deadline_tag(row.get("deadline"))
     if row.get("long_standing"):
         other_tags += '<span class="tag tag-long-standing">Long-standing</span>'
     other_tags += _stale_source_tag(row.get("stale_source_note"))
@@ -333,7 +551,8 @@ def _row_html(
     other_tags += _arrangement_tag(row.get("work_arrangement"))
     filter_attrs = _filter_data_attrs(
         sponsorship=row.get("visa_sponsorship"), arrangement=row.get("work_arrangement"),
-        is_new=row["new"], is_long_standing=row.get("long_standing", False),
+        is_new=row["new"], is_long_standing=row.get("long_standing", False), dream=row.get("dream"),
+        deadline=row.get("deadline"), fit=row.get("fit"),
     )
     date_display = _fmt_date(row["posted_at"]) or _fmt_first_seen(row.get("first_seen_at")) or "Date unknown"
     matches_html = "".join(f"<li>{_e(m)}</li>" for m in row["matches"])
@@ -343,7 +562,8 @@ def _row_html(
         if row.get("sponsorship_evidence")
         else ""
     )
-    meta_html = _job_meta_html(row.get("location"), row.get("salary_evidence"))
+    meta_html = _job_meta_html(row.get("location"), row.get("salary_evidence"), row.get("salary_tiers"))
+    pay_note = _pay_tiers_note(row.get("salary_tiers"))
     job_meta = f'<span class="job-meta">{meta_html}</span>' if meta_html else ""
     # Always emit .tags as its own grid child, even empty — summary's grid tracks are
     # positional (auto-placement fills them in DOM order), so omitting this element
@@ -370,7 +590,7 @@ def _row_html(
             salary_evidence=row.get("salary_evidence"), app_status=app["status"] if app else "",
         )
         if live
-        else ""
+        else _static_row_attrs(row["score"], row.get("posted_at"))
     )
     tagged = " fb-tagged" if label else ""
     return f'''
@@ -401,7 +621,7 @@ def _row_html(
           <h3>Gaps</h3>
           <ul>{gaps_html}</ul>
         </div>
-        {f'<div class="detail-meta">{sponsorship_note}</div>' if sponsorship_note else ""}{app_panel}
+        {f'<div class="detail-meta">{pay_note}{sponsorship_note}</div>' if (sponsorship_note or pay_note) else ""}{app_panel}
       </div>
     </details>'''
 
@@ -434,7 +654,7 @@ def _never_reviewed_row_html(
         undated_new_days=undated_new_days, undated_stale_days=undated_stale_days,
     )
     new_badge = '<span class="tag tag-new">New</span>' if is_new else ""
-    other_tags = ""
+    other_tags = _dream_tag(candidate.get("dream")) + _fit_tags(candidate.get("fit")) + _deadline_tag(candidate.get("deadline"))
     if is_long_standing:
         other_tags += '<span class="tag tag-long-standing">Long-standing</span>'
     other_tags += _stale_source_tag(candidate.get("stale_source_note"))
@@ -442,10 +662,13 @@ def _never_reviewed_row_html(
     other_tags += _arrangement_tag(candidate.get("work_arrangement"))
     filter_attrs = _filter_data_attrs(
         sponsorship=candidate.get("visa_sponsorship"), arrangement=candidate.get("work_arrangement"),
-        is_new=is_new, is_long_standing=is_long_standing,
+        is_new=is_new, is_long_standing=is_long_standing, dream=candidate.get("dream"),
+        deadline=candidate.get("deadline"), fit=candidate.get("fit"),
     )
     date_display = _fmt_date(posted_at) or _fmt_first_seen(first_seen_at) or "Date unknown"
-    meta_html = _job_meta_html(candidate.get("location_raw"), candidate.get("salary_evidence"))
+    meta_html = _job_meta_html(
+        candidate.get("location_raw"), candidate.get("salary_evidence"), candidate.get("salary_tiers")
+    )
     job_meta = f'<span class="job-meta">{meta_html}</span>' if meta_html else ""
     label = _live_label(feedback, candidate["source_key"], candidate["job_id"]) if live else None
     app = apps.get(f"{candidate['source_key']}|{candidate['job_id']}") if (live and apps) else None
@@ -466,7 +689,7 @@ def _never_reviewed_row_html(
             salary_evidence=candidate.get("salary_evidence"), app_status=app["status"] if app else "",
         )
         if live
-        else ""
+        else _static_row_attrs(None, posted_at)
     )
     tagged = " fb-tagged" if label else ""
     return f'''
@@ -706,12 +929,23 @@ _LIVE_STATIC_BLOCKS = (
     ('<script>\n(function () {\n  // Quick-glance client-side filtering', "</script>"),
 )
 
+_STATIC_FIELDS = """
+    <label class="toolbar-field">Min score <input type="number" id="filter-min-score" class="toolbar-num" min="0" max="100" step="5"></label>
+    <label class="toolbar-field">Posted <select id="filter-posted-days" class="toolbar-select"><option value="">any time</option><option value="7">last 7 days</option><option value="14">last 14 days</option><option value="30">last 30 days</option></select></label>
+    <label class="toolbar-field">Company <select id="filter-company" class="toolbar-select"><option value="">all</option></select></label>
+    """
+
 _LIVE_STYLE = """
   .live-toolbar-extra { display: contents; }
   .toolbar-field { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-soft); }
   .toolbar-num, .toolbar-select { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
   .toolbar-num { width: 64px; }
   .live-bar { position: fixed; bottom: 24px; right: 24px; z-index: 10; display: flex; flex-direction: column; align-items: flex-end; gap: 6px; font-family: "IBM Plex Mono", monospace; font-size: 12px; }
+  /* The bar is a right-aligned column whose own box is as wide as its widest child, so the empty space
+     beside a narrower pill used to eat clicks meant for a row's "View posting" link underneath. Only the
+     pills and buttons themselves take the pointer. */
+  .live-bar { pointer-events: none; }
+  .live-bar > * { pointer-events: auto; }
   .live-pill { padding: 8px 14px; border-radius: 999px; border: 1px solid var(--line); background: var(--surface); box-shadow: var(--shadow); font-weight: 600; }
   .live-pill[data-state="live"] { color: var(--accent); }
   .live-pill[data-state="saving"] { color: var(--ink-soft); }
@@ -731,6 +965,11 @@ _LIVE_STYLE = """
   .app-panel { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 12px 18px; align-items: flex-end; padding: 10px 16px 14px 74px; }
   .plain-row > .app-panel { padding-left: 74px; border-top: 1px dashed var(--line); }
   .app-panel[hidden] { display: none; }
+  .app-menu { position: fixed; z-index: 20; display: flex; flex-direction: column; min-width: 150px; padding: 4px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); box-shadow: 0 6px 20px rgba(0,0,0,.18); }
+  .app-menu[hidden] { display: none; }
+  .app-menu button { font: inherit; font-size: 13px; text-align: left; padding: 6px 10px; border: 0; border-radius: 6px; background: transparent; color: var(--ink); cursor: pointer; }
+  .app-menu button:hover { background: var(--accent-soft); color: var(--accent); }
+  .app-menu button.on { font-weight: 600; color: var(--accent); }
   .app-field { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-soft); }
   .app-field select, .app-field input, .app-field textarea { font: inherit; padding: 6px 8px; border: 1px solid var(--line); border-radius: 8px; background: var(--surface); color: inherit; }
   .app-field-notes { flex: 1 1 260px; }
@@ -827,6 +1066,9 @@ def render(
     live: bool = False,
     live_state: LiveState | None = None,
     theme: ResolvedTheme | None = None,
+    dream: DreamConfig | None = None,
+    fit: FitConfig | None = None,
+    deadline_soon_days: int = 14,
 ) -> tuple[str, dict[str, Any]]:
     if live and live_state is None:
         raise ValueError("live=True requires a LiveState")
@@ -861,7 +1103,15 @@ def render(
     for key, candidate in candidates.items():
         assessment = assess_map.get(key)
         if not assessment:
-            never_reviewed_candidates.append(candidate)  # already has source_key/job_id
+            never_reviewed_candidates.append(
+                {  # already has source_key/job_id
+                    **candidate, "dream": _dream_decision(candidate, dream),
+                    "fit": _fit_decision(candidate, None, fit, _dream_decision(candidate, dream)),
+                    "deadline": _deadline_info(
+                        candidate.get("application_deadline"), now=now, soon_days=deadline_soon_days
+                    ),
+                }
+            )
             continue
         posted_at = candidate.get("posted_at")
         first_seen_at = candidate.get("first_seen_at")
@@ -898,10 +1148,16 @@ def render(
                 "visa_sponsorship": candidate.get("visa_sponsorship"),
                 "sponsorship_evidence": candidate.get("sponsorship_evidence"),
                 "salary_evidence": candidate.get("salary_evidence"),
+                "salary_tiers": candidate.get("salary_tiers"),
                 "work_arrangement": candidate.get("work_arrangement"),
                 "state": candidate.get("state"),
                 "country": candidate.get("country"),
                 "stale_source_note": candidate.get("stale_source_note"),
+                "dream": _dream_decision(candidate, dream),
+                "fit": _fit_decision(candidate, assessment, fit, _dream_decision(candidate, dream)),
+                "deadline": _deadline_info(
+                    candidate.get("application_deadline"), now=now, soon_days=deadline_soon_days
+                ),
             }
         )
 
@@ -969,12 +1225,14 @@ def render(
         live_tokens = {
             "__LIVE_STYLE__": _LIVE_STYLE,
             "__LIVE_TOOLBAR__": _LIVE_TOOLBAR,
+            "__STATIC_FIELDS__": "",
             "__LIVE_SCRIPT__": _live_script_html(live_state, search_path.stem),
             "__LIVE_BAR__": _live_bar_html(live_state, sources),
         }
     else:
         live_tokens = {
             "__LIVE_STYLE__": "", "__LIVE_TOOLBAR__": "", "__LIVE_SCRIPT__": "", "__LIVE_BAR__": "",
+            "__STATIC_FIELDS__": _STATIC_FIELDS,
         }
     feedback = live_state.feedback if live_state else None
     apps = live_state.applications if live_state else None
@@ -1025,6 +1283,15 @@ def render(
     tokens["__LIVE_SCRIPT__"] += active_theme.script_html
     # Single pass: substituted text is never rescanned, so data containing a token is inert.
     out = re.sub(r"__[A-Z][A-Z0-9_]*__", lambda m: tokens.get(m.group(0), m.group(0)), template)
+    if dream is not None and dream.enabled:
+        out = _apply_dream_assets(out, live=live)
+    if fit is not None and fit.enabled:
+        out = _apply_fit_assets(out, live=live, show_pay=fit.show_pay)
+    if any(r.get("deadline") for r in rows) or any(c.get("deadline") for c in never_reviewed_candidates):
+        out = _inject_assets(
+            out, "deadline",
+            {k: v for k, v in _DEADLINE_ADDITIONS.items() if not (live and k == "js")},
+        )
     return out, {
         "strong": len(strong),
         "review": len(review),
@@ -1149,6 +1416,9 @@ def selection_render_kwargs(
         keywords=keywords,
         collection_fallback=not args.no_collection_fallback,
         theme=resolve_page_theme(args, settings, profile),
+        dream=settings.radar.dream,
+        fit=settings.radar.fit,
+        deadline_soon_days=settings.radar.deadline_soon_days,
     )
 
 
